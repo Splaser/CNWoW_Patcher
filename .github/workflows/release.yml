@@ -17,29 +17,22 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup w64devkit
+      - name: Build and test
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v2.9.0/w64devkit-x64-2.9.0.7z.exe" -OutFile w64devkit.exe
-          .\w64devkit.exe -y -oC:\w64devkit
-          echo "C:\w64devkit\w64devkit\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
-
-      - name: Build
-        shell: pwsh
-        run: |
-          windres -c 65001 src/resource.rc -O coff -o resource.o
-          gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
-          Get-Item "CN-WoW Patcher.exe" | Select-Object Length
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
 
       - name: Checksums
         shell: pwsh
         run: |
-          $exeSha = (Get-FileHash "CN-WoW Patcher.exe" -Algorithm SHA256).Hash
+          $exeSha = (Get-FileHash "build/Release/CN-WoW Patcher.exe" -Algorithm SHA256).Hash
           $tag = $env:GITHUB_REF_NAME
           $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
           if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
           $changelog = git log --pretty=format:"- %s" "$prev..$tag"
-          Compress-Archive -Path "CN-WoW Patcher.exe","CN-WoW Patcher.ini","README.md" -DestinationPath "CNWoW_Patcher-$tag.zip"
+          Compress-Archive -Path "build/Release/CN-WoW Patcher.exe","CN-WoW Patcher.ini","README.md","build/Release/LICENSE-*.txt" -DestinationPath "CNWoW_Patcher-$tag.zip"
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
           $changelog >> $env:GITHUB_OUTPUT
