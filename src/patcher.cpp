@@ -22,6 +22,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comctl32.lib")
 #endif
+#include "auto_exit.hpp"
 #include "offset_scan.hpp"
 #include "service_values.hpp"
 #include "win_resources.hpp"
@@ -59,6 +60,8 @@
 #define IDC_CHAOS      1006
 #define IDC_HINT_LBL   1007
 #define IDC_TOP_LBL    1008
+#define IDC_AUTO_EXIT  1009
+#define IDC_EXIT_BTN   1010
 #define IDM_CHAOS_RANDOM 2000
 #define IDM_LAUNCH_BASE  2001   // + g_metaClients 下标
 
@@ -68,6 +71,7 @@
 static HWND g_hwnd;
 static std::atomic<HWND> g_hwndLog{};
 static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_chkChaos, g_lblHint;
+static bool g_autoExit = false;
 static GdiObject<HFONT> g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static GdiObject<HBRUSH> g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
@@ -158,7 +162,13 @@ static struct { DWORD pid; int target; ULONGLONG time; } g_pending[MAX_PROC];
 static int g_pendingN = 0;
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
-static struct { DWORD pid; ULONGLONG start; bool imageReady; } g_pinPids[MAX_PROC];
+static struct {
+    DWORD pid;
+    ULONGLONG start;
+    bool imageReady;
+    bool running;
+    bool applied;
+} g_pinPids[MAX_PROC];
 static int g_pinN = 0;
 static int g_doneN = 0;
 
@@ -293,7 +303,9 @@ typedef struct {
     HANDLE UniqueProcessId;
 } SPI_HEAD;
 
-static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
+static ULONGLONG GetProcStartTime(DWORD pid);
+
+static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max, ULONGLONG* startTimes) {
 #ifdef _WIN64
     typedef LONG (WINAPI *NtQSI)(ULONG, PVOID, ULONG, PULONG);
     static const auto qsi = reinterpret_cast<NtQSI>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
@@ -321,7 +333,11 @@ static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max
             if (len > 63) len = 63;
             memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
             name[len] = 0;
-            if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
+            if (match(name) && n < max) {
+                pids[n] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
+                if (startTimes) startTimes[n] = static_cast<ULONGLONG>(spi->CreateTime.QuadPart);
+                ++n;
+            }
         }
         if (!spi->NextEntryOffset) break;
         p += spi->NextEntryOffset;
@@ -332,8 +348,8 @@ static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max
 #endif
 }
 
-static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
-    int fast = FindProcessesFast(match, pids, max);
+static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max, ULONGLONG* startTimes = nullptr) {
+    int fast = FindProcessesFast(match, pids, max, startTimes);
     if (fast >= 0) return fast;
     // 兜底：Toolhelp 快照
     int n = 0;
@@ -343,7 +359,11 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap.get(), &pe)) {
         do {
-            if (match(pe.szExeFile) && n < max) pids[n++] = pe.th32ProcessID;
+            if (match(pe.szExeFile) && n < max) {
+                pids[n] = pe.th32ProcessID;
+                if (startTimes) startTimes[n] = GetProcStartTime(pids[n]);
+                ++n;
+            }
         } while (Process32NextW(snap.get(), &pe));
     }
     return n;
@@ -898,23 +918,22 @@ static const wchar_t* ScanErrorText(ScanError error) {
 
 struct PinJob { DWORD pid; ULONGLONG start; };
 
-static DWORD WINAPI UncensorPinThread(LPVOID param) {
-    const std::unique_ptr<PinJob> job(static_cast<PinJob*>(param));
-    const auto pid = job->pid;
+static bool PatchUncensor(const PinJob& job) {
+    const auto pid = job.pid;
     const WinHandle reader(OpenProcess(readAccess, FALSE, pid));
-    if (!reader) return 0;
+    if (!reader) return false;
     const auto created = StartTime(reader.get());
-    if (created != job->start) return 0;
+    if (created != job.start) return false;
 
     wchar_t path[1024]{};
     DWORD pathSize = std::size(path);
-    if (!QueryFullProcessImageNameW(reader.get(), 0, path, &pathSize)) return 0;
+    if (!QueryFullProcessImageNameW(reader.get(), 0, path, &pathSize)) return false;
     const auto kind = KindFromPath(path);
     const auto* fallback = OffForKind(kind);
-    if (!fallback) return 0;
+    if (!fallback) return false;
     if (AgeMs(created) >= PATCH_ACTIVE_MS) {
         AntiSetKind(kind, 5);
-        return 0;
+        return false;
     }
 
     wchar_t portal[32]{};
@@ -926,7 +945,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     if (!cn) {
         AntiSetKind(kind, knownPortal ? 3 : 4);
         if (!knownPortal) LogMsg(L"pid %lu: 无法确认国服 portal，跳过反和谐", pid);
-        if (!needsLocale) return 0;
+        if (!needsLocale) return false;
     } else {
         AntiSetKind(kind, 0);
     }
@@ -939,12 +958,12 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         if (cn) AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: 无法读取客户端文件的 PE 头", pid);
         PinLog("PE headers unavailable pid=%lu", pid);
-        return 0;
+        return false;
     }
 
     // Code sections become readable in stages during startup.
     if (const auto age = AgeMs(created); age < 200) {
-        if (WaitForSingleObject(reader.get(), 200 - static_cast<DWORD>(age)) != WAIT_TIMEOUT) return 0;
+        if (WaitForSingleObject(reader.get(), 200 - static_cast<DWORD>(age)) != WAIT_TIMEOUT) return false;
     }
 
     std::expected<ResolvedOffsets, ScanError> scanned = std::unexpected(ScanError::unreadable);
@@ -955,7 +974,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     };
     try {
         do {
-            if (!g_thrRunning) return 0;
+            if (!g_thrRunning) return false;
             base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
             if (base) scanned = ScanOffsets(read, base, *fallback, std::span(fileHeaders).first(headerSize));
             if (scanned) break;
@@ -970,17 +989,17 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         if (cn) AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: %ls", pid, ScanErrorText(scanned.error()));
         PinLog("PE scan pid=%lu failed status=%d", pid, static_cast<int>(scanned.error()));
-        return 0;
+        return false;
     }
     const auto& offsets = scanned->offsets;
     if (!cn) {
         SetImageReady(pid, created, true);
-        return 0;
+        return false;
     }
     const auto elapsed = AgeMs(created);
     if (elapsed >= PATCH_ACTIVE_MS) {
         AntiSetKind(kind, 5);
-        return 0;
+        return false;
     }
 
     const WinHandle writer(OpenProcess(writeAccess, FALSE, pid));
@@ -990,19 +1009,19 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         !ReadMemory(reader.get(), address, &current, sizeof(current)) || current > 1) {
         AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: 默认值地址无法安全写入", pid);
-        return 0;
+        return false;
     }
 
     // Keep service-object reads and writes off the startup byte writer.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     const auto end = GetTickCount64() + (PATCH_ACTIVE_MS - elapsed);
     std::atomic_bool ambiguousService{false};
+    bool serviceSynchronized = false;
     std::jthread service;
     auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         ServiceState state;
         bool firstCheck = true;
-        bool reported = false;
         while (!stop.stop_requested() && g_thrRunning && GetTickCount64() < end) {
             const auto result = NormalizeService(writer.get(), base, *scanned, state);
             const auto checkedAt = AgeMs(created);
@@ -1020,8 +1039,8 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
                 }
             }
             if (ambiguousService) return;
-            if (result == ServiceResult::applied && !reported) {
-                reported = true;
+            if (result == ServiceResult::applied && !serviceSynchronized) {
+                serviceSynchronized = true;
                 AntiSetKind(kind, 1);
                 PinLog("service synchronized pid=%lu age_ms=%llu zero=%s", pid, checkedAt,
                        !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared");
@@ -1029,7 +1048,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             }
             if (WaitForSingleObject(writer.get(), 10) != WAIT_TIMEOUT) return;
         }
-        if (!reported && !stop.stop_requested() && g_thrRunning) {
+        if (!serviceSynchronized && !stop.stop_requested() && g_thrRunning) {
             AntiSetKind(kind, 4);
             PinLog("service not synchronized pid=%lu age_ms=%llu", pid, AgeMs(created));
             LogMsg(L"pid %lu: 窗口内未能同步反和谐服务对象", pid);
@@ -1037,10 +1056,14 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     };
 
     unsigned writes = 0;
+    bool writerFailed = false;
     const BYTE zero = 0;
     for (int failures = 0; g_thrRunning && !ambiguousService && GetTickCount64() < end;) {
         if (!WriteMemory(writer.get(), address, &zero, sizeof(zero))) {
-            if (++failures > 64) break;
+            if (++failures > 64) {
+                writerFailed = true;
+                break;
+            }
             continue;
         }
         failures = 0;
@@ -1057,6 +1080,11 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         }
         if ((writes & 0xFFF) == 0 && WaitForSingleObject(writer.get(), 0) == WAIT_OBJECT_0) break;
     }
+    const bool finishedWindow = GetTickCount64() >= end;
+    if (service.joinable()) {
+        if (!finishedWindow) service.request_stop();
+        service.join();
+    }
     if (ambiguousService) {
         SetImageReady(pid, created, false);
         AntiSetKind(kind, 4);
@@ -1065,6 +1093,21 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     } else if (!writes) {
         AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: 写入 overrideArchive 默认值失败", pid);
+    }
+    return g_thrRunning && finishedWindow && !writerFailed && !ambiguousService && serviceSynchronized;
+}
+
+static DWORD WINAPI UncensorPinThread(LPVOID param) {
+    const std::unique_ptr<PinJob> job(static_cast<PinJob*>(param));
+    const bool applied = PatchUncensor(*job);
+    const std::lock_guard lock(g_pinCS);
+    for (int i = 0; i < g_pinN; ++i) {
+        auto& pin = g_pinPids[i];
+        if (pin.pid == job->pid && pin.start == job->start) {
+            pin.running = false;
+            pin.applied = applied;
+            break;
+        }
     }
     return 0;
 }
@@ -1103,7 +1146,7 @@ static BOOL PinOnce(DWORD pid) {
     auto job = std::unique_ptr<PinJob>(new (std::nothrow) PinJob{pid, st});
     if (!job || !StartWorker(UncensorPinThread, job.get())) return FALSE;
     job.release();
-    g_pinPids[g_pinN++] = {pid, st, false};
+    g_pinPids[g_pinN++] = {pid, st, false, true, false};
     return TRUE;
 }
 
@@ -1491,6 +1534,68 @@ static void PatchAll(void) {
     if (jackpot == 2) LogMsg(L"龙飞走了，堡垒化了…");
     if (jackpot == 3) LogMsg(L"光源远征了…");
 }
+
+static bool AutoExitReady() {
+    const std::unique_lock patchLock(g_patchCS, std::try_to_lock);
+    if (!patchLock) return false;
+    const std::unique_lock pinLock(g_pinCS, std::try_to_lock);
+    if (!pinLock) return false;
+
+    const bool hasApplied = std::ranges::any_of(std::span(g_pinPids).first(g_pinN),
+                                               [](const auto& pin) { return pin.applied; });
+    if (!hasApplied && std::ranges::none_of(std::span(g_targets).first(g_targetCount),
+                                           [](const auto& target) { return target.parsedDone; }))
+        return false;
+
+    // Take a fresh snapshot so a newly launched client can keep the app open.
+    std::array<DWORD, MAX_PROC + 1> pids{};
+    std::array<ULONGLONG, MAX_PROC + 1> starts{};
+    const int count = FindProcesses(IsWowName, pids.data(), static_cast<int>(pids.size()), starts.data());
+    if (count <= 0 || count > MAX_PROC) return false;
+    std::array<ClientPatchProgress, MAX_PROC> progress{};
+    for (int i = 0; i < count; ++i) {
+        const auto pid = pids[i];
+        const auto start = starts[i];
+        if (!start || AgeMs(start) < PATCH_ACTIVE_MS) {
+            progress[i] = ClientPatchProgress::waiting;
+            continue;
+        }
+        const auto pins = std::span(g_pinPids).first(g_pinN);
+        const auto pin = std::ranges::find_if(pins, [&](const auto& entry) {
+            return entry.pid == pid && entry.start == start;
+        });
+        if (pin != pins.end() && pin->running) {
+            progress[i] = ClientPatchProgress::waiting;
+            continue;
+        }
+        const bool localeApplied = std::ranges::any_of(std::span(g_targets).first(g_targetCount),
+            [&](const auto& target) { return target.pid == pid && target.startTime == start && target.parsedDone; });
+        progress[i] = localeApplied || (pin != pins.end() && pin->applied) ?
+            ClientPatchProgress::applied : ClientPatchProgress::finished;
+    }
+    return ShouldAutoExit(std::span(progress).first(count), g_fullScanBusy);
+}
+
+static constexpr wchar_t SETTINGS_KEY[] = L"Software\\CNWoWPatcher";
+static constexpr wchar_t AUTO_EXIT_VALUE[] = L"AutoExit";
+
+static bool LoadAutoExit() {
+    DWORD value = 0, size = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, AUTO_EXIT_VALUE, RRF_RT_REG_DWORD,
+                       nullptr, &value, &size) == ERROR_SUCCESS && value == 1;
+}
+
+static bool SaveAutoExit(bool enabled) {
+    HKEY rawKey{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, nullptr, 0, KEY_SET_VALUE,
+                        nullptr, &rawKey, nullptr) != ERROR_SUCCESS)
+        return false;
+    const RegistryKey key(rawKey);
+    const DWORD value = enabled ? 1u : 0u;
+    return RegSetValueExW(key.get(), AUTO_EXIT_VALUE, 0, REG_DWORD,
+                         reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS;
+}
+
 static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
 static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
 
@@ -1503,7 +1608,7 @@ static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
         else SetTextColor(hdc, COL_TEXT);
         return (LRESULT)g_brBG.get();
     }
-    if (id == IDC_CHAOS) {
+    if (id == IDC_CHAOS || id == IDC_AUTO_EXIT) {
         SetTextColor(hdc, COL_TEXT);
         return (LRESULT)g_brBG.get();
     }
@@ -2008,6 +2113,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             30, 296, W - 184 - 40, 26, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
 
+        g_autoExit = LoadAutoExit();
+        const HWND autoExit = CreateWindowExW(0, L"BUTTON", L"处理完成后自动退出",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            30, 340, 320, 36, hwnd, (HMENU)IDC_AUTO_EXIT, nullptr, nullptr);
+        SendMessageW(autoExit, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
+        SendMessageW(autoExit, BM_SETCHECK, g_autoExit ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        const HWND exitButton = CreateWindowExW(0, L"BUTTON", L"彻底退出",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            bx + 600 - 120, 340, 120, 36, hwnd, (HMENU)IDC_EXIT_BTN, nullptr, nullptr);
+        SendMessageW(exitButton, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
 
         memset(&g_nid, 0, sizeof(g_nid));
         g_nid.cbSize = sizeof(g_nid);
@@ -2038,6 +2154,21 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT*)lp;
+        if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_EXIT_BTN) {
+            auto r = di->rcItem;
+            const GdiObject<HBRUSH> brush(CreateSolidBrush(di->itemState & ODS_SELECTED ? COL_GRAY : COL_PANEL));
+            FillRect(di->hDC, &r, brush.get());
+            SetBkMode(di->hDC, TRANSPARENT);
+            SetTextColor(di->hDC, COL_TEXT);
+            wchar_t text[16]{};
+            GetWindowTextW(di->hwndItem, text, static_cast<int>(std::size(text)));
+            DrawTextW(di->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (di->itemState & ODS_FOCUS) {
+                InflateRect(&r, -3, -3);
+                DrawFocusRect(di->hDC, &r);
+            }
+            return TRUE;
+        }
         if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_START_BTN) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
@@ -2079,9 +2210,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORBTN:
         return (LRESULT)OnCtlColor(hwnd, (HDC)wp, (HWND)lp, msg);
     case WM_TIMER:
+        if (g_autoExit && AutoExitReady()) {
+            PinLog("auto exit: patch work completed");
+            DestroyWindow(hwnd);
+            return 0;
+        }
         UpdateUI();
         return 0;
     case WM_COMMAND:
+        if (LOWORD(wp) == IDC_EXIT_BTN && HIWORD(wp) == BN_CLICKED) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) == IDC_AUTO_EXIT && HIWORD(wp) == BN_CLICKED) {
+            g_autoExit = IsDlgButtonChecked(hwnd, IDC_AUTO_EXIT) == BST_CHECKED;
+            if (!SaveAutoExit(g_autoExit)) LogMsg(L"无法保存自动退出设置");
+            return 0;
+        }
         if (LOWORD(wp) == IDC_START_BTN) {
             LaunchClient(g_launchTarget);
             return 0;
@@ -2127,7 +2272,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = 700; mmi->ptMinTrackSize.y = 380;
+        mmi->ptMinTrackSize.x = 700; mmi->ptMinTrackSize.y = 420;
         return 0;
     }
     case WM_TRAYICON:
@@ -2222,22 +2367,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher   " APP_VER L"   Author: " APP_AUTH,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 720, 400, NULL, NULL, hInst, NULL);
+        CW_USEDEFAULT, CW_USEDEFAULT, 720, 440, NULL, NULL, hInst, NULL);
     if (!hwnd) return 0;
     SetDarkTitle(hwnd);
-    ShowWindow(hwnd, SW_SHOW);
 
     {
         int sw = GetSystemMetrics(SM_CXSCREEN);
         int sh = GetSystemMetrics(SM_CYSCREEN);
-        RECT wr;
+        RECT wr{}, client{};
         GetWindowRect(hwnd, &wr);
-        int w = wr.right - wr.left, h = wr.bottom - wr.top;
-        SetWindowPos(hwnd, NULL, (sw - w) / 2, (sh - h) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        GetClientRect(hwnd, &client);
+        const int w = wr.right - wr.left;
+        // The footer is laid out in client pixels. Reserve its space after measuring the native frame.
+        const int h = wr.bottom - wr.top + std::max<LONG>(0, 400 - client.bottom);
+        SetWindowPos(hwnd, nullptr, (sw - w) / 2, (sh - h) / 2, w, h, SWP_NOZORDER);
     }
+    ShowWindow(hwnd, SW_SHOW);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && IsDialogMessageW(hwnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

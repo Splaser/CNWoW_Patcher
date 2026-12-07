@@ -1,3 +1,4 @@
+#include "auto_exit.hpp"
 #include "offset_scan.hpp"
 #include "service_values.hpp"
 
@@ -251,6 +252,18 @@ void TestServiceValues() {
     Check(IsServiceBoolean(mixed), "rejected a partially updated service boolean");
     Check(!IsServiceBoolean(invalid), "accepted an unrelated service field");
 }
+
+void TestAutoExit() {
+    using Progress = ClientPatchProgress;
+    constexpr std::array completed{Progress::applied, Progress::finished};
+    constexpr std::array noSuccess{Progress::finished, Progress::finished};
+    constexpr std::array anotherClientActive{Progress::applied, Progress::waiting};
+    Check(!ShouldAutoExit({}, false), "exited automatically with no running client");
+    Check(!ShouldAutoExit(noSuccess, false), "exited automatically without a successful patch");
+    Check(!ShouldAutoExit(anotherClientActive, false), "exited while another client was still being processed");
+    Check(!ShouldAutoExit(completed, true), "exited while a locale worker was still running");
+    Check(ShouldAutoExit(completed, false), "did not exit after completing successful patch work");
+}
 } // namespace
 
 int main() {
@@ -261,4 +274,5 @@ int main() {
     TestChainedRegionComparison();
     TestRewrittenMappedHeaders();
     TestServiceValues();
+    TestAutoExit();
 }
