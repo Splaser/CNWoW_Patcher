@@ -998,20 +998,32 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     const auto end = GetTickCount64() + (PATCH_ACTIVE_MS - elapsed);
     std::atomic_bool ambiguousService{false};
     std::jthread service;
-    auto normalize = [&](std::stop_token stop) {
+    auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         ServiceState state;
+        bool firstCheck = true;
         bool reported = false;
         while (!stop.stop_requested() && g_thrRunning && GetTickCount64() < end) {
             const auto result = NormalizeService(writer.get(), base, *scanned, state);
-            if (result == ServiceResult::ambiguous) {
-                ambiguousService = true;
-                return;
+            const auto checkedAt = AgeMs(created);
+            if (result == ServiceResult::ambiguous) ambiguousService = true;
+            if (firstCheck) {
+                firstCheck = false;
+                if (!ambiguousService) SetImageReady(pid, created, true);
+                PinLog("pin pid=%lu sig=0x%lX default=0x%lX service=0x%lX scan_age_ms=%llu first_write_ms=%llu initial=%u",
+                       pid, static_cast<unsigned long>(offsets.sig_rva), static_cast<unsigned long>(offsets.uncensor_rva),
+                       static_cast<unsigned long>(offsets.svc_rva), elapsed, firstWrite, static_cast<unsigned>(current));
+                if (offsets.region_rva) {
+                    DWORD region{};
+                    if (ReadMemory(reader.get(), base + offsets.region_rva, &region, sizeof(region)))
+                        PinLog("region probe=%lu pid=%lu", region, pid);
+                }
             }
+            if (ambiguousService) return;
             if (result == ServiceResult::applied && !reported) {
                 reported = true;
                 AntiSetKind(kind, 1);
-                PinLog("service synchronized pid=%lu age_ms=%llu zero=%s", pid, AgeMs(created),
+                PinLog("service synchronized pid=%lu age_ms=%llu zero=%s", pid, checkedAt,
                        !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared");
                 LogMsg(L"pid %lu: 反和谐服务对象已同步", pid);
             }
@@ -1036,19 +1048,12 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             const auto firstWrite = AgeMs(created);
             AntiSetKind(kind, 6);
             try {
-                service = std::jthread(normalize);
-            } catch (const std::system_error&) {
+                service = std::jthread(normalize, firstWrite);
+            } catch (const std::exception&) {
+                SetImageReady(pid, created, true);
+                AntiSetKind(kind, 4);
                 LogMsg(L"pid %lu: 无法启动服务对象线程", pid);
             }
-            PinLog("pin pid=%lu sig=0x%lX default=0x%lX service=0x%lX scan_age_ms=%llu first_write_ms=%llu initial=%u",
-                   pid, static_cast<unsigned long>(offsets.sig_rva), static_cast<unsigned long>(offsets.uncensor_rva),
-                   static_cast<unsigned long>(offsets.svc_rva), elapsed, firstWrite, static_cast<unsigned>(current));
-            if (offsets.region_rva) {
-                DWORD region{};
-                if (ReadMemory(reader.get(), base + offsets.region_rva, &region, sizeof(region)))
-                    PinLog("region probe=%lu pid=%lu", region, pid);
-            }
-            SetImageReady(pid, created, true);
         }
         if ((writes & 0xFFF) == 0 && WaitForSingleObject(writer.get(), 0) == WAIT_OBJECT_0) break;
     }
