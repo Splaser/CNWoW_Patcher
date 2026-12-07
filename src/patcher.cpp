@@ -23,11 +23,13 @@
 #pragma comment(lib, "comctl32.lib")
 #endif
 #include "offset_scan.hpp"
+#include "service_values.hpp"
 #include "win_resources.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -222,7 +224,7 @@ static BOOL IsBnetName(const wchar_t *n) {
 // 客户端类型：按安装目录名区分。经典系（经典旧世/周年服/时光服/怀旧服）
 // 的进程是 WowClassic.exe，正式服与无限服是 Wow.exe。
 typedef enum { CK_RETAIL, CK_FOREVER, CK_CLASSIC_ERA, CK_ANNIVERSARY, CK_CLASSIC_TITAN, CK_CLASSIC, CK_NONE } ClientKind;
-// 反和谐状态（按客户端类型）：0=处理中 1=已生效 3=非国服 4=验证失败 5=窗口已过
+// 反和谐状态（按客户端类型）：0=处理中 1=已生效 3=非国服 4=验证失败 5=窗口已过 6=等待服务对象
 static std::atomic<LONG> g_kindAnti[8];
 static void AntiSetKind(ClientKind k, LONG st) { if ((int)k >= 0 && (int)k < 8) g_kindAnti[k] = st; }
 // 大小写不敏感的子串查找：安装目录可能是 _Retail_、_Classic_Era_ 等
@@ -765,9 +767,28 @@ struct ServiceState {
     std::uintptr_t object{};
     std::uintptr_t zeroString{};
     std::uint32_t valueOffset{};
+    bool allocatedString{};
 };
 
 enum class ServiceResult { pending, applied, ambiguous };
+
+static std::expected<std::uintptr_t, ServiceLiteralError> SharedServiceZero(HANDLE process, std::uintptr_t one) {
+    MEMORY_BASIC_INFORMATION page{};
+    if (VirtualQueryEx(process, reinterpret_cast<const void*>(one), &page, sizeof(page)) != sizeof(page) ||
+        page.State != MEM_COMMIT || (page.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return std::unexpected(ServiceLiteralError::no_match);
+    const auto base = reinterpret_cast<std::uintptr_t>(page.BaseAddress);
+    constexpr std::uintptr_t radius = 0x2000;
+    const auto before = std::min(one - base, radius);
+    const auto after = std::min(page.RegionSize - (one - base), radius);
+    std::array<std::uint8_t, 2 * radius> buffer;
+    const auto start = one - before;
+    if (!ReadMemory(process, start, buffer.data(), before + after))
+        return std::unexpected(ServiceLiteralError::no_match);
+    const auto match = FindServiceZero(std::span(buffer).first(before + after), before);
+    if (!match) return std::unexpected(match.error());
+    return start + *match;
+}
 
 static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
                                       const ResolvedOffsets& resolved, ServiceState& state) {
@@ -776,8 +797,6 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
     const auto fallback = ServiceObject(process, base, resolved.fallback_svc_rva);
     if (derived && fallback && derived != fallback) return ServiceResult::ambiguous;
     const auto object = derived ? derived : fallback;
-    constexpr std::array<std::uint32_t, 3> one{0x3f800000, 1, 1};
-    constexpr std::array<std::uint32_t, 3> zero{};
     std::array<std::uint32_t, 0x168 / 4> snapshot{};
     if (!object || !ReadMemory(process, object, snapshot.data(), sizeof(snapshot)))
         return ServiceResult::pending;
@@ -788,58 +807,82 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
 
     constexpr std::array<std::uint32_t, 4> slots{0x08, 0x50, 0x118, 0x160};
     std::array<char, slots.size()> slotValues{};
-    std::uintptr_t existingZero = 0;
+    std::uintptr_t onePointer = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
         std::uintptr_t pointer{};
         memcpy(&pointer, reinterpret_cast<const char*>(snapshot.data()) + slots[i], sizeof(pointer));
         char literal[2]{};
-        if (pointer && ReadMemory(process, pointer, literal, sizeof(literal)) && !literal[1] &&
-            (literal[0] == '0' || literal[0] == '1')) {
-            slotValues[i] = literal[0];
-            if (literal[0] == '0') existingZero = pointer;
+        if (!pointer || !ReadMemory(process, pointer, literal, sizeof(literal)) || literal[1] ||
+            (literal[0] != '0' && literal[0] != '1'))
+            return ServiceResult::pending;
+        slotValues[i] = literal[0];
+        if (literal[0] == '1') {
+            if (onePointer && pointer != onePointer) return ServiceResult::ambiguous;
+            onePointer = pointer;
         }
     }
 
-    auto value = [&](std::size_t off) { return std::span(snapshot).subspan(off / 4, one.size()); };
+    auto value = [&](std::size_t off) { return std::span(snapshot).subspan(off / 4).first<serviceOne.size()>(); };
     std::uint32_t discovered = 0;
-    for (std::uint32_t off = 0x98; off + sizeof(one) <= slots.back(); off += 4) {
-        if (!std::ranges::equal(value(off), one)) continue;
+    for (std::uint32_t off = 0x98; off + sizeof(serviceOne) <= slots.back(); off += 4) {
+        if (!std::ranges::equal(value(off), serviceOne)) continue;
         if (discovered) return ServiceResult::ambiguous;
         discovered = off;
     }
-    if (discovered && state.valueOffset && discovered != state.valueOffset)
+    // The version-checked layout also identifies partially re-registered values.
+    const auto hinted = offsets.svc_value_off == slots[2] + sizeof(std::uintptr_t) &&
+        IsServiceBoolean(value(offsets.svc_value_off)) ? offsets.svc_value_off : 0u;
+    if (discovered && ((state.valueOffset && discovered != state.valueOffset) || (hinted && discovered != hinted)))
         return ServiceResult::ambiguous;
-    if (discovered) state.valueOffset = discovered;
-
-    // A pre-zeroed default can be recognized by the existing string slot and
-    // the version-checked layout. Neither a null service nor an unknown tuple is writable.
-    if (!state.valueOffset && offsets.svc_value_off == slots[2] + sizeof(std::uintptr_t) &&
-        slotValues[2] && std::ranges::equal(value(offsets.svc_value_off), zero))
-        state.valueOffset = offsets.svc_value_off;
-    if (!state.valueOffset || !WritableAddress(process, object, sizeof(snapshot)))
+    if (!state.valueOffset) state.valueOffset = discovered ? discovered : hinted;
+    if (!state.valueOffset || !IsServiceBoolean(value(0x10)) || !IsServiceBoolean(value(state.valueOffset)) ||
+        !WritableAddress(process, object, sizeof(snapshot)))
         return ServiceResult::pending;
 
-    if (!state.zeroString && !existingZero && std::ranges::find(slotValues, '1') != slotValues.end()) {
-        auto* memory = VirtualAllocEx(process, nullptr, 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (memory) {
-            constexpr char zeroLiteral[] = "0";
-            const auto address = reinterpret_cast<std::uintptr_t>(memory);
-            const auto initialized = WriteMemory(process, address, zeroLiteral, sizeof(zeroLiteral));
-            for (std::size_t i = 0; initialized && i < slots.size(); ++i) {
-                if (slotValues[i] == '1' && WriteMemory(process, object + slots[i], &address, sizeof(address))) {
-                    state.zeroString = address; // The client now owns this string's lifetime.
-                    break;
-                }
+    constexpr char zeroLiteral[] = "0";
+    if (onePointer && state.zeroString) {
+        char actual[sizeof(zeroLiteral)]{};
+        if (!ReadMemory(process, state.zeroString, actual, sizeof(actual)) ||
+            std::memcmp(actual, zeroLiteral, sizeof(actual)) != 0)
+            state.zeroString = 0;
+    }
+    void* allocation = nullptr;
+    if (onePointer && !state.zeroString) {
+        state.allocatedString = false;
+        const auto shared = SharedServiceZero(process, onePointer);
+        if (shared) {
+            state.zeroString = *shared;
+        } else if (shared.error() == ServiceLiteralError::ambiguous) {
+            return ServiceResult::ambiguous;
+        } else {
+            allocation = VirtualAllocEx(process, nullptr, sizeof(zeroLiteral), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!allocation) return ServiceResult::pending;
+            state.zeroString = reinterpret_cast<std::uintptr_t>(allocation);
+            if (!WriteMemory(process, state.zeroString, zeroLiteral, sizeof(zeroLiteral))) {
+                VirtualFreeEx(process, allocation, 0, MEM_RELEASE);
+                state.zeroString = 0;
+                return ServiceResult::pending;
             }
-            if (!state.zeroString) VirtualFreeEx(process, memory, 0, MEM_RELEASE);
         }
     }
-    const auto zeroString = existingZero ? existingZero : state.zeroString;
-    for (std::size_t i = 0; zeroString && i < slots.size(); ++i)
-        if (slotValues[i] == '1')
-            WriteMemory(process, object + slots[i], &zeroString, sizeof(zeroString));
+    bool published = false;
+    bool complete = true;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (slotValues[i] != '1') continue;
+        if (WriteMemory(process, object + slots[i], &state.zeroString, sizeof(state.zeroString))) published = true;
+        else complete = false;
+    }
+    // Once a slot references the fallback string, it must live with the client.
+    if (allocation && !published) {
+        VirtualFreeEx(process, allocation, 0, MEM_RELEASE);
+        state.zeroString = 0;
+    }
+    if (allocation && published) state.allocatedString = true;
+    if (!complete) return ServiceResult::pending;
     for (auto off : {0x10u, state.valueOffset})
-        if (std::ranges::equal(value(off), one)) WriteMemory(process, object + off, zero.data(), sizeof(zero));
+        if (!std::ranges::equal(value(off), serviceZero) &&
+            !WriteMemory(process, object + off, serviceZero.data(), sizeof(serviceZero)))
+            return ServiceResult::pending;
     return ServiceResult::applied;
 }
 
@@ -900,8 +943,8 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     }
 
     // Code sections become readable in stages during startup.
-    if (const auto age = AgeMs(created); age < 250) {
-        if (WaitForSingleObject(reader.get(), 250 - static_cast<DWORD>(age)) != WAIT_TIMEOUT) return 0;
+    if (const auto age = AgeMs(created); age < 200) {
+        if (WaitForSingleObject(reader.get(), 200 - static_cast<DWORD>(age)) != WAIT_TIMEOUT) return 0;
     }
 
     std::expected<ResolvedOffsets, ScanError> scanned = std::unexpected(ScanError::unreadable);
@@ -930,11 +973,10 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         return 0;
     }
     const auto& offsets = scanned->offsets;
-    PinLog("PE scan pid=%lu sig=0x%lX default=0x%lX service=0x%lX", pid,
-        static_cast<unsigned long>(offsets.sig_rva), static_cast<unsigned long>(offsets.uncensor_rva),
-        static_cast<unsigned long>(offsets.svc_rva));
-    SetImageReady(pid, created, true);
-    if (!cn) return 0;
+    if (!cn) {
+        SetImageReady(pid, created, true);
+        return 0;
+    }
     const auto elapsed = AgeMs(created);
     if (elapsed >= PATCH_ACTIVE_MS) {
         AntiSetKind(kind, 5);
@@ -950,43 +992,72 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         LogMsg(L"pid %lu: 默认值地址无法安全写入", pid);
         return 0;
     }
-    if (offsets.region_rva) {
-        DWORD region{};
-        if (ReadMemory(reader.get(), base + offsets.region_rva, &region, sizeof(region)))
-            PinLog("region probe=%lu pid=%lu", region, pid);
-    }
 
-    // The registration can run again during login. Keep the original
-    // process-age window and limit service-object checks to 10 ms intervals.
+    // Keep service-object reads and writes off the startup byte writer.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     const auto end = GetTickCount64() + (PATCH_ACTIVE_MS - elapsed);
-    auto serviceAt = GetTickCount64();
-    ServiceState service;
+    std::atomic_bool ambiguousService{false};
+    std::jthread service;
+    auto normalize = [&](std::stop_token stop) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        ServiceState state;
+        bool reported = false;
+        while (!stop.stop_requested() && g_thrRunning && GetTickCount64() < end) {
+            const auto result = NormalizeService(writer.get(), base, *scanned, state);
+            if (result == ServiceResult::ambiguous) {
+                ambiguousService = true;
+                return;
+            }
+            if (result == ServiceResult::applied && !reported) {
+                reported = true;
+                AntiSetKind(kind, 1);
+                PinLog("service synchronized pid=%lu age_ms=%llu zero=%s", pid, AgeMs(created),
+                       !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared");
+                LogMsg(L"pid %lu: 反和谐服务对象已同步", pid);
+            }
+            if (WaitForSingleObject(writer.get(), 10) != WAIT_TIMEOUT) return;
+        }
+        if (!reported && !stop.stop_requested() && g_thrRunning) {
+            AntiSetKind(kind, 4);
+            PinLog("service not synchronized pid=%lu age_ms=%llu", pid, AgeMs(created));
+            LogMsg(L"pid %lu: 窗口内未能同步反和谐服务对象", pid);
+        }
+    };
+
     unsigned writes = 0;
     const BYTE zero = 0;
-    for (int failures = 0; g_thrRunning && GetTickCount64() < end;) {
-        const auto now = GetTickCount64();
-        if (now >= serviceAt) {
-            serviceAt = now + 10;
-            if (NormalizeService(writer.get(), base, *scanned, service) == ServiceResult::ambiguous) {
-                SetImageReady(pid, created, false);
-                AntiSetKind(kind, 4);
-                LogMsg(L"pid %lu: 找到多个服务对象或默认值字段，已停止反和谐", pid);
-                return 0;
-            }
-        }
+    for (int failures = 0; g_thrRunning && !ambiguousService && GetTickCount64() < end;) {
         if (!WriteMemory(writer.get(), address, &zero, sizeof(zero))) {
             if (++failures > 64) break;
             continue;
         }
         failures = 0;
         if (++writes == 1) {
-            AntiSetKind(kind, 1);
-            LogMsg(L"pid %lu: 已锁定 overrideArchive 默认值", pid);
+            const auto firstWrite = AgeMs(created);
+            AntiSetKind(kind, 6);
+            try {
+                service = std::jthread(normalize);
+            } catch (const std::system_error&) {
+                LogMsg(L"pid %lu: 无法启动服务对象线程", pid);
+            }
+            PinLog("pin pid=%lu sig=0x%lX default=0x%lX service=0x%lX scan_age_ms=%llu first_write_ms=%llu initial=%u",
+                   pid, static_cast<unsigned long>(offsets.sig_rva), static_cast<unsigned long>(offsets.uncensor_rva),
+                   static_cast<unsigned long>(offsets.svc_rva), elapsed, firstWrite, static_cast<unsigned>(current));
+            if (offsets.region_rva) {
+                DWORD region{};
+                if (ReadMemory(reader.get(), base + offsets.region_rva, &region, sizeof(region)))
+                    PinLog("region probe=%lu pid=%lu", region, pid);
+            }
+            SetImageReady(pid, created, true);
         }
         if ((writes & 0xFFF) == 0 && WaitForSingleObject(writer.get(), 0) == WAIT_OBJECT_0) break;
     }
-    if (!writes) {
+    if (ambiguousService) {
+        SetImageReady(pid, created, false);
+        AntiSetKind(kind, 4);
+        PinLog("service ambiguous pid=%lu", pid);
+        LogMsg(L"pid %lu: 服务对象、字段或字符串有歧义，已停止反和谐", pid);
+    } else if (!writes) {
         AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: 写入 overrideArchive 默认值失败", pid);
     }
@@ -1475,6 +1546,7 @@ static const wchar_t *AntiStateText(LONG st) {
     if (st == 3) return L"非国服无需反和谐";
     if (st == 4) return L"反和谐验证失败";
     if (st == 5) return L"反和谐已过窗口";
+    if (st == 6) return L"等待反和谐服务对象";
     return st == 1 ? L"反和谐" : L"反和谐处理中";
 }
 static void UpdateUI(void) {

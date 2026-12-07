@@ -351,6 +351,17 @@ std::expected<void, ScanError> InspectFunction(
     const Image& image, const CodeSection& section, const RuntimeFunction& function, const ZydisDecoder& decoder,
     const ClientOffsets& fallback, std::optional<Registration>& match) {
     const auto code = section.function(function);
+    // A function with no candidate store cannot pass registration validation.
+    auto remaining = code;
+    while (!remaining.empty()) {
+        const auto* store = static_cast<const std::uint8_t*>(std::memchr(remaining.data(), 0x88, remaining.size()));
+        if (!store) return {};
+        remaining = remaining.subspan(store - remaining.data());
+        if (Matches(remaining, storePattern)) break;
+        remaining = remaining.subspan(1);
+    }
+    if (remaining.empty()) return {};
+
     std::vector<std::pair<Rva, Rva>> references;
     std::vector<Registration> candidates;
     Rva signature = 0;

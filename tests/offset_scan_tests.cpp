@@ -1,4 +1,5 @@
 #include "offset_scan.hpp"
+#include "service_values.hpp"
 
 #include <windows.h>
 
@@ -228,6 +229,28 @@ void TestRewrittenMappedHeaders() {
     Check(fixture.scan({}, 0, original) == std::unexpected(ScanError::invalid_image),
           "accepted executable headers from a different build");
 }
+
+void TestServiceValues() {
+    std::array<std::uint8_t, 0x400> pool{};
+    constexpr std::size_t one = 0x188;
+    pool[one] = '1';
+    pool[0x100] = '0';
+    const auto shared = FindServiceZero(pool, one);
+    Check(shared && *shared == 0x100, "missed the client's shared zero literal");
+    pool[0x200] = '0';
+    Check(FindServiceZero(pool, one) == std::unexpected(ServiceLiteralError::ambiguous),
+          "selected between two zero literals");
+    pool[0x1ff] = '1';
+    Check(FindServiceZero(pool, one) == shared, "matched a zero inside another string");
+    pool[0x100] = 0;
+    Check(FindServiceZero(pool, one) == std::unexpected(ServiceLiteralError::no_match),
+          "selected a non-literal as zero");
+
+    const std::array<std::uint32_t, 3> mixed{serviceOne[0], 0, 1};
+    const std::array<std::uint32_t, 3> invalid{serviceOne[0], 0, 2};
+    Check(IsServiceBoolean(mixed), "rejected a partially updated service boolean");
+    Check(!IsServiceBoolean(invalid), "accepted an unrelated service field");
+}
 } // namespace
 
 int main() {
@@ -237,4 +260,5 @@ int main() {
     TestPeValidation();
     TestChainedRegionComparison();
     TestRewrittenMappedHeaders();
+    TestServiceValues();
 }
