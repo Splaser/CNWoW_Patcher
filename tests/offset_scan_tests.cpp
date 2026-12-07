@@ -67,6 +67,15 @@ struct Fixture {
         put(0x80 + sizeof(IMAGE_NT_HEADERS64) + sizeof(header) * index, header);
     }
 
+    void function(unsigned begin, unsigned end, unsigned unwind = rdata) {
+        put(pdata + functionCount * 12, std::array<unsigned, 3>{begin, end, unwind});
+        ++functionCount;
+        constexpr auto directories = 0x80 + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                                     offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory);
+        put(directories + IMAGE_DIRECTORY_ENTRY_EXCEPTION * sizeof(IMAGE_DATA_DIRECTORY) + 4,
+            functionCount * 12);
+    }
+
     unsigned registration(unsigned start, unsigned dest = target, bool embedded = false,
                           bool lateReference = false, unsigned name = rdata + 0x14,
                           bool clobberBl = false, std::uint8_t region = 5) {
@@ -82,12 +91,43 @@ struct Fixture {
         rip(ip, {0x88, 0x1d}, dest);
         if (lateReference) rip(ip, {0x48, 0x8d, 0x0d}, name);
         emit(ip, {0xc3});
-        put(pdata + functionCount * 12, std::array<unsigned, 3>{start, ip, rdata});
-        ++functionCount;
-        constexpr auto directories = 0x80 + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
-                                     offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory);
-        put(directories + IMAGE_DIRECTORY_ENTRY_EXCEPTION * sizeof(IMAGE_DATA_DIRECTORY) + 4,
-            functionCount * 12);
+        function(start, ip);
+        return sig;
+    }
+
+    unsigned chainedRegistration(std::uint8_t constant = 5, bool branchToCold = true,
+                                 bool clobberEax = false, bool clobberR15 = false, bool skipGetter = false) {
+        constexpr auto parent = text + 0x10, hot = text + 0x11, cold = text + 0x100, getter = text + 0x600;
+        constexpr auto parentUnwind = rdata + 0x200, hotUnwind = rdata + 0x240, coldUnwind = rdata + 0x280;
+        auto ip = parent;
+        emit(ip, {0x90});
+        function(parent, hot, parentUnwind);
+        put(parentUnwind, std::uint8_t{1});
+        // CHAININFO v1 with one unwind-code slot plus one padding slot.
+        for (const auto unwind : {hotUnwind, coldUnwind}) {
+            put(unwind, std::array<std::uint8_t, 4>{0x21, 0, 1, 0});
+            put(unwind + 8, std::array<unsigned, 3>{parent, hot, parentUnwind});
+        }
+        emit(ip, {0x41, 0xbf, constant, 0, 0, 0}); // mov r15d, imm32
+        rip(ip, {0x0f, 0x8f}, branchToCold ? cold : cold + 1); // jg cold
+        function(hot, ip, hotUnwind);
+
+        ip = cold;
+        if (skipGetter) emit(ip, {0x75, 5}); // jne past the call
+        rip(ip, {0xe8}, getter);
+        if (clobberEax) emit(ip, {0x31, 0xc0}); // xor eax,eax
+        if (clobberR15) emit(ip, {0x41, 0xbf, 4, 0, 0, 0});
+        rip(ip, {0x48, 0x8d, 0x15}, rdata + 0x14);
+        emit(ip, {0x44, 0x39, 0xf8}); // cmp eax,r15d
+        const auto sig = ip;
+        emit(ip, {0x0f, 0x94, 0xc3});
+        rip(ip, {0x88, 0x1d}, target);
+        emit(ip, {0xc3});
+        function(cold, ip, coldUnwind);
+
+        ip = getter;
+        rip(ip, {0x8b, 0x05}, data + 0x10);
+        emit(ip, {0xc3});
         return sig;
     }
 
@@ -151,6 +191,25 @@ void TestPeValidation() {
     fixture.section(3, data, IMAGE_SCN_MEM_READ);
     Check(fixture.scan() == std::unexpected(ScanError::invalid_image), "accepted overlapping sections");
 }
+
+void TestChainedRegionComparison() {
+    Fixture fixture;
+    const auto sig = fixture.chainedRegistration();
+    const auto result = fixture.scan();
+    Check(result && result->offsets.sig_rva == sig && result->offsets.uncensor_rva == target &&
+          result->offsets.region_rva == data + 0x10, "split registration did not resolve without INI hints");
+    fixture.registration(text + 0x200, target + 0x100);
+    Check(fixture.scan() == std::unexpected(ScanError::ambiguous), "split registration bypassed uniqueness");
+
+    std::array<Fixture, 5> rejected;
+    rejected[0].chainedRegistration(4);
+    rejected[1].chainedRegistration(5, false);
+    rejected[2].chainedRegistration(5, true, true);
+    rejected[3].chainedRegistration(5, true, false, true);
+    rejected[4].chainedRegistration(5, true, false, false, true);
+    for (const auto& invalid : rejected)
+        Check(invalid.scan() == std::unexpected(ScanError::no_match), "accepted unproved register comparison");
+}
 } // namespace
 
 int main() {
@@ -158,4 +217,5 @@ int main() {
     TestRejectNoMatch();
     TestFallbackAndAmbiguity();
     TestPeValidation();
+    TestChainedRegionComparison();
 }

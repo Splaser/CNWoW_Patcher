@@ -56,6 +56,8 @@ struct RuntimeFunction {
     Rva begin;
     Rva end;
     Rva unwind;
+
+    bool operator==(const RuntimeFunction&) const = default;
 };
 static_assert(sizeof(RuntimeFunction) == 12);
 
@@ -141,6 +143,45 @@ struct Image {
         const auto* section = sectionAt(rva, size);
         return section && section->has(IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, IMAGE_SCN_MEM_EXECUTE);
     }
+
+    const RuntimeFunction* functionBeginning(Rva begin) const {
+        const auto it = std::ranges::lower_bound(functions, begin, {}, &RuntimeFunction::begin);
+        return it != functions.end() && it->begin == begin ? &*it : nullptr;
+    }
+
+    const RuntimeFunction* chainedParent(const RuntimeFunction& function) const {
+        std::array<std::uint8_t, 4> header{};
+        const auto* section = sectionAt(function.unwind, header.size());
+        if (!section || !section->has(IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE) ||
+            !readAt(function.unwind, header))
+            return nullptr;
+        const unsigned version = header[0] & 7;
+        constexpr unsigned chainInfo = 4;
+        if ((version != 1 && version != 2) || header[0] >> 3 != chainInfo) return nullptr;
+        // Two-byte unwind-code slots are padded to an even count before the chained entry.
+        const auto offset = static_cast<Rva>(header.size()) + ((header[2] + 1u) & ~1u) * 2;
+        if (!section->contains(function.unwind, offset + sizeof(RuntimeFunction))) return nullptr;
+        RuntimeFunction chain{};
+        if (!readObject(function.unwind + offset, chain)) return nullptr;
+        const auto* parent = functionBeginning(chain.begin);
+        return parent && *parent == chain && parent->end <= function.begin ? parent : nullptr;
+    }
+};
+
+struct CodeSection {
+    Bytes bytes;
+    Rva begin;
+
+    Bytes from(Rva rva) const {
+        if (rva < begin || rva - begin >= bytes.size()) return {};
+        return bytes.subspan(rva - begin);
+    }
+
+    Bytes function(const RuntimeFunction& frame) const {
+        const auto tail = from(frame.begin);
+        const auto size = frame.end - frame.begin;
+        return tail.size() >= size ? tail.first(size) : Bytes{};
+    }
 };
 
 bool Register(const ZydisDecodedOperand& operand, ZydisRegister reg) {
@@ -161,12 +202,98 @@ std::optional<Rva> Target(const ZydisDecodedInstruction& instruction,
     return std::nullopt;
 }
 
-bool WritesRbx(const ZydisDecodedInstruction& instruction, const ZydisDecodedOperand* operands) {
-    return std::ranges::any_of(std::span(operands, instruction.operand_count), [](const auto& operand) {
+bool WritesRegister(const ZydisDecodedInstruction& instruction,
+                    const ZydisDecodedOperand* operands, ZydisRegister reg) {
+    return std::ranges::any_of(std::span(operands, instruction.operand_count), [=](const auto& operand) {
         return operand.type == ZYDIS_OPERAND_TYPE_REGISTER &&
                (operand.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-               ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, operand.reg.value) == ZYDIS_REGISTER_RBX;
+               ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, operand.reg.value) == reg;
     });
+}
+
+Rva GetterRegion(const Image& image, const CodeSection& code, const ZydisDecoder& decoder, Rva getter) {
+    auto bytes = code.from(getter);
+    ZydisDecodedInstruction inst{};
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes.data(), bytes.size(), &inst, ops)) ||
+        inst.mnemonic != ZYDIS_MNEMONIC_MOV || inst.operand_count_visible != 2 ||
+        !Register(ops[0], ZYDIS_REGISTER_EAX) || !RipRelative(ops[1], 32))
+        return 0;
+    const auto rva = Target(inst, ops[1], getter);
+    bytes = bytes.subspan(inst.length);
+    if (!rva || !image.writable(*rva, sizeof(Rva)) ||
+        !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes.data(), bytes.size(), &inst, ops)) ||
+        inst.mnemonic != ZYDIS_MNEMONIC_RET || inst.operand_count_visible != 0)
+        return 0;
+    return *rva;
+}
+
+bool NonvolatileGpr(ZydisRegister reg) {
+    switch (reg) {
+    case ZYDIS_REGISTER_RBX: case ZYDIS_REGISTER_RBP: case ZYDIS_REGISTER_RSI: case ZYDIS_REGISTER_RDI:
+    case ZYDIS_REGISTER_R12: case ZYDIS_REGISTER_R13: case ZYDIS_REGISTER_R14: case ZYDIS_REGISTER_R15:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SetsRegionConstant(const ZydisDecodedInstruction& inst, const ZydisDecodedOperand* ops, ZydisRegister reg) {
+    return inst.mnemonic == ZYDIS_MNEMONIC_MOV && inst.operand_count_visible == 2 &&
+           Register(ops[0], reg) && ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u == 5;
+}
+
+bool RegionConstantAtComparison(const Image& image, const CodeSection& code, const RuntimeFunction& cold,
+                                const ZydisDecoder& decoder, Rva call, Rva compare, ZydisRegister reg) {
+    const auto enclosing = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
+    if (!NonvolatileGpr(enclosing)) return false;
+
+    // A split function can set the comparison constant in its main body and
+    // use it in a cold block. Require an unwind-linked fragment and a decoded edge.
+    const auto* parent = image.chainedParent(cold);
+    if (!parent) return false;
+    const auto* body = image.functionBeginning(parent->end);
+    if (!body || body->end > cold.begin || image.chainedParent(*body) != parent) return false;
+
+    bool isFive = false;
+    Rva branchTarget = body->begin;
+    for (auto bytes = code.function(*body); !bytes.empty();) {
+        ZydisDecodedInstruction inst{};
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes.data(), bytes.size(), &inst, ops))) return false;
+        const auto ip = body->end - static_cast<Rva>(bytes.size());
+        bytes = bytes.subspan(inst.length);
+        if (WritesRegister(inst, ops, enclosing)) isFive = ip >= branchTarget && SetsRegionConstant(inst, ops, reg);
+        const auto category = inst.meta.category;
+        if (category == ZYDIS_CATEGORY_COND_BR || category == ZYDIS_CATEGORY_UNCOND_BR) {
+            if (ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return false;
+            const auto dest = Target(inst, ops[0], ip);
+            if (!dest) return false;
+            if (*dest == cold.begin) break;
+            if (category == ZYDIS_CATEGORY_UNCOND_BR || *dest <= ip) return false;
+            branchTarget = std::max(branchTarget, *dest);
+        }
+        if (category == ZYDIS_CATEGORY_RET || bytes.empty()) return false;
+    }
+    if (!isFive) return false;
+
+    auto bytes = code.from(cold.begin).first(compare - cold.begin);
+    while (!bytes.empty()) {
+        ZydisDecodedInstruction inst{};
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes.data(), bytes.size(), &inst, ops)) ||
+            WritesRegister(inst, ops, enclosing) || inst.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
+            inst.meta.category == ZYDIS_CATEGORY_RET)
+            return false;
+        const auto ip = compare - static_cast<Rva>(bytes.size());
+        if (inst.meta.category == ZYDIS_CATEGORY_COND_BR && ip < call) {
+            if (ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return false;
+            const auto dest = Target(inst, ops[0], ip);
+            if (!dest || (*dest > call && *dest <= compare)) return false;
+        }
+        bytes = bytes.subspan(inst.length);
+    }
+    return true;
 }
 
 struct Registration {
@@ -192,21 +319,24 @@ std::expected<bool, ScanError> ReferencesArchive(
 }
 
 std::expected<void, ScanError> InspectFunction(
-    const Image& image, Bytes code, Rva begin, const ZydisDecoder& decoder,
+    const Image& image, const CodeSection& section, const RuntimeFunction& function, const ZydisDecoder& decoder,
     const ClientOffsets& fallback, std::optional<Registration>& match) {
+    const auto code = section.function(function);
     std::vector<std::pair<Rva, Rva>> references;
     std::vector<Registration> candidates;
     Rva signature = 0;
     Rva signatureRegion = 0;
     bool comparedToFive = false;
     Rva comparedRegion = 0;
+    std::optional<Rva> eaxCall;
+    Rva eaxCallSite = 0;
 
     for (std::size_t pos = 0; pos < code.size();) {
         ZydisDecodedInstruction inst{};
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
         const auto tail = code.subspan(pos);
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, tail.data(), tail.size(), &inst, ops))) break;
-        const auto ip = begin + static_cast<Rva>(pos);
+        const auto ip = function.begin + static_cast<Rva>(pos);
         pos += inst.length;
 
         if (inst.mnemonic == ZYDIS_MNEMONIC_LEA && inst.operand_count_visible == 2 &&
@@ -221,7 +351,8 @@ std::expected<void, ScanError> InspectFunction(
             if (dest && image.writable(*dest, 1)) candidates.push_back({signature, ip, *dest, signatureRegion});
         }
         const auto category = inst.meta.category;
-        if (WritesRbx(inst, ops) || category == ZYDIS_CATEGORY_UNCOND_BR || category == ZYDIS_CATEGORY_RET)
+        if (signature && (WritesRegister(inst, ops, ZYDIS_REGISTER_RBX) ||
+                          category == ZYDIS_CATEGORY_UNCOND_BR || category == ZYDIS_CATEGORY_RET))
             signature = 0;
         if (comparedToFive && inst.mnemonic == ZYDIS_MNEMONIC_SETZ && inst.operand_count_visible == 1 &&
             Register(ops[0], ZYDIS_REGISTER_BL) && Matches(tail, setPattern)) {
@@ -234,12 +365,26 @@ std::expected<void, ScanError> InspectFunction(
             comparedToFive = false;
         if (category == ZYDIS_CATEGORY_CALL || category == ZYDIS_CATEGORY_UNCOND_BR || category == ZYDIS_CATEGORY_RET)
             comparedToFive = false;
-        if (inst.mnemonic == ZYDIS_MNEMONIC_CMP && inst.operand_count_visible == 2 &&
-            ops[0].size == 32 && ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u == 5) {
-            const bool rip = RipRelative(ops[0], 32);
-            comparedRegion = rip ? Target(inst, ops[0], ip).value_or(0) : 0;
-            comparedToFive = ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER ||
-                             (rip && image.writable(comparedRegion, sizeof(Rva)));
+        if (inst.mnemonic == ZYDIS_MNEMONIC_CMP && inst.operand_count_visible == 2 && ops[0].size == 32) {
+            if (ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u == 5) {
+                const bool rip = RipRelative(ops[0], 32);
+                comparedRegion = rip ? Target(inst, ops[0], ip).value_or(0) : 0;
+                comparedToFive = ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER ||
+                                 (rip && image.writable(comparedRegion, sizeof(Rva)));
+            } else if (eaxCall && Register(ops[0], ZYDIS_REGISTER_EAX) &&
+                       ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                comparedRegion = GetterRegion(image, section, decoder, *eaxCall);
+                comparedToFive = comparedRegion &&
+                    RegionConstantAtComparison(image, section, function, decoder, eaxCallSite, ip, ops[1].reg.value);
+            }
+        }
+        if (category == ZYDIS_CATEGORY_CALL) {
+            eaxCall = ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative ?
+                      Target(inst, ops[0], ip) : std::nullopt;
+            eaxCallSite = ip;
+        } else if (eaxCall && (WritesRegister(inst, ops, ZYDIS_REGISTER_RAX) ||
+                               category == ZYDIS_CATEGORY_UNCOND_BR || category == ZYDIS_CATEGORY_RET)) {
+            eaxCall.reset();
         }
     }
 
@@ -276,6 +421,7 @@ std::expected<ResolvedOffsets, ScanError> ScanOffsets(
             return std::unexpected(ScanError::invalid_image);
         std::vector<std::uint8_t> bytes(section.header.Misc.VirtualSize);
         if (!image.readAt(start, bytes)) return std::unexpected(ScanError::unreadable);
+        const CodeSection code{bytes, start};
 
         // Search for possible SETZ sites first. Decode from the unwind table's function start
         // so the three bytes inside another instruction cannot be mistaken for a match.
@@ -293,8 +439,7 @@ std::expected<ResolvedOffsets, ScanError> ScanOffsets(
                 remaining = remaining.subspan(1);
                 continue;
             }
-            const auto code = Bytes{bytes}.subspan(fn->begin - start, fn->end - fn->begin);
-            if (auto status = InspectFunction(image, code, fn->begin, decoder, fallback, match); !status)
+            if (auto status = InspectFunction(image, code, *fn, decoder, fallback, match); !status)
                 return std::unexpected(status.error());
             remaining = Bytes{bytes}.subspan(fn->end - start);
         }
