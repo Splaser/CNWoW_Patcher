@@ -899,8 +899,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         return 0;
     }
 
-    // The mapped executable is briefly unreadable during startup. Give the
-    // loader time to finish before treating a missing or ambiguous match as final.
+    // Code sections become readable in stages during startup.
     if (const auto age = AgeMs(created); age < 250) {
         if (WaitForSingleObject(reader.get(), 250 - static_cast<DWORD>(age)) != WAIT_TIMEOUT) return 0;
     }
@@ -916,7 +915,10 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             if (!g_thrRunning) return 0;
             base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
             if (base) scanned = ScanOffsets(read, base, *fallback, std::span(fileHeaders).first(headerSize));
-            if (scanned || scanned.error() != ScanError::unreadable) break;
+            if (scanned) break;
+            const auto error = scanned.error();
+            const bool starting = error == ScanError::no_match && AgeMs(created) < 1000;
+            if (error != ScanError::unreadable && !starting) break;
         } while (GetTickCount64() < scanEnd && WaitForSingleObject(reader.get(), 25) == WAIT_TIMEOUT);
     } catch (const std::bad_alloc&) {
         scanned = std::unexpected(ScanError::unreadable);
