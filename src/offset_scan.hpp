@@ -23,4 +23,5 @@ enum class ScanError { unreadable, invalid_image, no_match, ambiguous };
 using MemoryReader = std::function<bool(std::uintptr_t, std::span<std::uint8_t>)>;
 
 [[nodiscard]] std::expected<ResolvedOffsets, ScanError> ScanOffsets(
-    const MemoryReader& read, std::uintptr_t base, const ClientOffsets& fallback);
+    const MemoryReader& read, std::uintptr_t base, const ClientOffsets& fallback,
+    std::span<const std::uint8_t> fileHeaders = {});

@@ -131,14 +131,15 @@ struct Fixture {
         return sig;
     }
 
-    auto scan(ClientOffsets fallback = {}, unsigned failAt = 0) const {
+    auto scan(ClientOffsets fallback = {}, unsigned failAt = 0,
+              std::span<const std::uint8_t> fileHeaders = {}) const {
         return ScanOffsets([&](std::uintptr_t address, std::span<std::uint8_t> out) {
             const auto rva = address - base;
             if (rva > bytes.size() || out.size() > bytes.size() - rva ||
                 (failAt && rva <= failAt && failAt - rva < out.size())) return false;
             std::ranges::copy(std::span(bytes).subspan(rva, out.size()), out.begin());
             return true;
-        }, base, fallback);
+        }, base, fallback, fileHeaders);
     }
 };
 
@@ -210,6 +211,23 @@ void TestChainedRegionComparison() {
     for (const auto& invalid : rejected)
         Check(invalid.scan() == std::unexpected(ScanError::no_match), "accepted unproved register comparison");
 }
+
+void TestRewrittenMappedHeaders() {
+    Fixture fixture;
+    const auto sig = fixture.chainedRegistration();
+    const auto original = fixture.bytes;
+    constexpr auto file = 0x80 + offsetof(IMAGE_NT_HEADERS64, FileHeader);
+    constexpr auto optional = 0x80 + offsetof(IMAGE_NT_HEADERS64, OptionalHeader);
+    fixture.put(file + offsetof(IMAGE_FILE_HEADER, Machine), WORD{IMAGE_FILE_MACHINE_IA64});
+    fixture.put(optional + offsetof(IMAGE_OPTIONAL_HEADER64, SizeOfHeaders), DWORD{0xffffffff});
+    fixture.put(optional + offsetof(IMAGE_OPTIONAL_HEADER64, NumberOfRvaAndSizes), DWORD{0xffffffff});
+    Check(fixture.scan() == std::unexpected(ScanError::invalid_image), "rewritten mapped headers were accepted");
+    const auto result = fixture.scan({}, 0, original);
+    Check(result && result->offsets.sig_rva == sig, "rejected matching executable headers on disk");
+    fixture.put(file + offsetof(IMAGE_FILE_HEADER, TimeDateStamp), DWORD{42});
+    Check(fixture.scan({}, 0, original) == std::unexpected(ScanError::invalid_image),
+          "accepted executable headers from a different build");
+}
 } // namespace
 
 int main() {
@@ -218,4 +236,5 @@ int main() {
     TestFallbackAndAmbiguity();
     TestPeValidation();
     TestChainedRegionComparison();
+    TestRewrittenMappedHeaders();
 }

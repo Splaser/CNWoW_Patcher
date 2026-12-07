@@ -66,6 +66,7 @@ struct Image {
     std::vector<RuntimeFunction> functions;
     const MemoryReader& read;
     std::uintptr_t base;
+    Bytes fileHeaders;
     Rva size{};
 
     bool readAt(Rva rva, std::span<std::uint8_t> bytes) const {
@@ -74,6 +75,13 @@ struct Image {
 
     template <typename T> bool readObject(Rva rva, T& value) const {
         return readAt(rva, {reinterpret_cast<std::uint8_t*>(&value), sizeof(value)});
+    }
+
+    template <typename T> bool readHeader(Rva rva, T& value) const {
+        if (fileHeaders.empty()) return readObject(rva, value);
+        if (rva > fileHeaders.size() || sizeof(value) > fileHeaders.size() - rva) return false;
+        std::memcpy(&value, fileHeaders.data() + rva, sizeof(value));
+        return true;
     }
 
     const Section* sectionAt(Rva rva, std::size_t length) const {
@@ -86,13 +94,13 @@ struct Image {
         size = static_cast<Rva>(std::min<std::uintptr_t>(
             std::numeric_limits<Rva>::max(), std::numeric_limits<std::uintptr_t>::max() - base));
         IMAGE_DOS_HEADER dos{};
-        if (!readObject(0, dos)) return std::unexpected(ScanError::unreadable);
+        if (!readHeader(0, dos)) return std::unexpected(ScanError::unreadable);
         if (dos.e_magic != IMAGE_DOS_SIGNATURE ||
             dos.e_lfanew < static_cast<LONG>(sizeof(dos)) || dos.e_lfanew > 0x10000)
             return std::unexpected(ScanError::invalid_image);
 
         IMAGE_NT_HEADERS64 nt{};
-        if (!readObject(dos.e_lfanew, nt)) return std::unexpected(ScanError::unreadable);
+        if (!readHeader(dos.e_lfanew, nt)) return std::unexpected(ScanError::unreadable);
         const auto& opt = nt.OptionalHeader;
         const auto count = nt.FileHeader.NumberOfSections;
         const auto table = dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader)
@@ -103,11 +111,32 @@ struct Image {
             table + count * sizeof(IMAGE_SECTION_HEADER) > opt.SizeOfHeaders ||
             opt.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION)
             return std::unexpected(ScanError::invalid_image);
+        if (!fileHeaders.empty()) {
+            // The client rewrites fields in the mapped header. Tie the file headers
+            // to the loaded image using fields that remain stable and the section table.
+            IMAGE_DOS_HEADER remoteDos{};
+            IMAGE_NT_HEADERS64 remoteNt{};
+            if (!readObject(0, remoteDos) || !readObject(dos.e_lfanew, remoteNt))
+                return std::unexpected(ScanError::unreadable);
+            if (remoteDos.e_magic != dos.e_magic || remoteDos.e_lfanew != dos.e_lfanew ||
+                remoteNt.Signature != nt.Signature || remoteNt.FileHeader.TimeDateStamp != nt.FileHeader.TimeDateStamp ||
+                remoteNt.FileHeader.NumberOfSections != count ||
+                remoteNt.FileHeader.SizeOfOptionalHeader != nt.FileHeader.SizeOfOptionalHeader ||
+                remoteNt.OptionalHeader.Magic != opt.Magic || remoteNt.OptionalHeader.SizeOfImage != opt.SizeOfImage)
+                return std::unexpected(ScanError::invalid_image);
+        }
         size = opt.SizeOfImage;
         for (unsigned i = 0; i < count; ++i) {
             Section section{};
-            if (!readObject(static_cast<Rva>(table + i * sizeof(section.header)), section.header))
+            const auto entry = static_cast<Rva>(table + i * sizeof(section.header));
+            if (!readHeader(entry, section.header))
                 return std::unexpected(ScanError::unreadable);
+            if (!fileHeaders.empty()) {
+                IMAGE_SECTION_HEADER remote{};
+                if (!readObject(entry, remote)) return std::unexpected(ScanError::unreadable);
+                if (std::memcmp(&section.header, &remote, sizeof(remote)) != 0)
+                    return std::unexpected(ScanError::invalid_image);
+            }
             const auto start = section.header.VirtualAddress;
             const auto length = section.header.Misc.VirtualSize;
             if (!length) continue;
@@ -404,8 +433,8 @@ std::expected<void, ScanError> InspectFunction(
 } // namespace
 
 std::expected<ResolvedOffsets, ScanError> ScanOffsets(
-    const MemoryReader& read, std::uintptr_t base, const ClientOffsets& fallback) {
-    Image image{{}, {}, read, base};
+    const MemoryReader& read, std::uintptr_t base, const ClientOffsets& fallback, Bytes fileHeaders) {
+    Image image{{}, {}, read, base, fileHeaders};
     if (const auto loaded = image.load(); !loaded) return std::unexpected(loaded.error());
     ZydisDecoder decoder{};
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);

@@ -888,6 +888,17 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         AntiSetKind(kind, 0);
     }
 
+    std::array<std::uint8_t, 0x12000> fileHeaders;
+    std::size_t headerSize = 0;
+    if (const File exe(_wfopen(path, L"rb")); exe)
+        headerSize = fread(fileHeaders.data(), 1, fileHeaders.size(), exe.get());
+    if (!headerSize) {
+        if (cn) AntiSetKind(kind, 4);
+        LogMsg(L"pid %lu: 无法读取客户端文件的 PE 头", pid);
+        PinLog("PE headers unavailable pid=%lu", pid);
+        return 0;
+    }
+
     // The mapped executable is briefly unreadable during startup. Give the
     // loader time to finish before treating a missing or ambiguous match as final.
     if (const auto age = AgeMs(created); age < 250) {
@@ -904,7 +915,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         do {
             if (!g_thrRunning) return 0;
             base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
-            if (base) scanned = ScanOffsets(read, base, *fallback);
+            if (base) scanned = ScanOffsets(read, base, *fallback, std::span(fileHeaders).first(headerSize));
             if (scanned || scanned.error() != ScanError::unreadable) break;
         } while (GetTickCount64() < scanEnd && WaitForSingleObject(reader.get(), 25) == WAIT_TIMEOUT);
     } catch (const std::bad_alloc&) {
