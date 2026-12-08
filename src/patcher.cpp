@@ -49,7 +49,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.22.0"
+#define APP_VER  L"v1.23.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -63,7 +63,6 @@
 #define IDC_AUTO_EXIT  1009
 #define IDC_EXIT_BTN   1010
 #define IDM_CHAOS_RANDOM 2000
-#define IDM_LAUNCH_BASE  2001   // + g_metaClients 下标
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
@@ -152,16 +151,21 @@ static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned
 }
 
 #define MAX_PROC 16
-// 补丁窗口：进程启动后 2 分钟内才有意义（启动注册 + 登录重新注册 + 运行时表出现）。
-// 窗口结束后完全放手，不再写、不再校验、不再扫描，只保留新进程监视。
-#define PATCH_ACTIVE_MS 120000
+// 进程启动 10 秒后停止补丁读写，只保留新进程监视。
+#define PATCH_ACTIVE_MS 10000
 enum class LocaleResult { pending, no_match, ambiguous, unreadable, write_error, applied, stopped };
-static struct { DWORD pid; ULONGLONG startTime; int target; ULONGLONG lastScan; BOOL parsedDone; BOOL quiet;
-                LocaleResult lastResult; } g_targets[MAX_PROC];
-static struct { DWORD pid; int target; ULONGLONG time; } g_pending[MAX_PROC];
-static int g_pendingN = 0;
+struct LocaleTarget {
+    DWORD pid;
+    ULONGLONG startTime;
+    std::optional<int> target;
+    ULONGLONG lastScan{};
+    std::uintptr_t focusedAddress{};
+    bool focusActive{};
+    bool parsedDone{};
+    LocaleResult lastResult{LocaleResult::pending};
+};
+static LocaleTarget g_targets[MAX_PROC];
 static int g_targetCount = 0;
-static DWORD g_done[MAX_PROC];
 static struct {
     DWORD pid;
     ULONGLONG start;
@@ -170,7 +174,6 @@ static struct {
     bool applied;
 } g_pinPids[MAX_PROC];
 static int g_pinN = 0;
-static int g_doneN = 0;
 
 static wchar_t g_keyBuf[16];
 static int g_keyBufLen = 0;
@@ -258,33 +261,21 @@ static ClientKind KindFromPath(const wchar_t *path) {
 }
 typedef struct {
     ClientKind kind;
-    const wchar_t *dir;      // 安装目录名
-    const wchar_t *exe;      // 可执行文件名
-    const wchar_t *label;    // 界面/日志名
-    const wchar_t *product;  // 战网产品 ID（agent/catalog 用）
-    const wchar_t *bnLaunch; // 战网 --exec="launch X" 的启动名（已实测的才填）
+    const wchar_t *label;
 } ClientMeta;
 static const ClientMeta g_metaClients[] = {
-    { CK_RETAIL,        L"_retail_",        L"Wow.exe",        L"正式服",     L"wow",               L"WoW" },
-    { CK_FOREVER,       L"_forever_",       L"Wow.exe",        L"无限服",     L"wowf",              L"WoWF" },
-    // 经典系共用战网启动名 WoWC，具体启动哪个经典版本由战网启动器里当前
-    // 选择的版本决定；战网不可用时回退直接拉起对应 exe。
-    { CK_CLASSIC_TITAN, L"_classic_titan_", L"WowClassic.exe", L"时光服",     L"wow_classic_titan", L"WoWC" },
-    { CK_CLASSIC,       L"_classic_",       L"WowClassic.exe", L"熊猫人怀旧", L"wow_classic",       L"WoWC" },
-    { CK_ANNIVERSARY,   L"_anniversary_",   L"WowClassic.exe", L"周年服",     L"wow_anniversary",   L"WoWC" },
-    { CK_CLASSIC_ERA,   L"_classic_era_",   L"WowClassic.exe", L"经典旧世",   L"wow_classic_era",   L"WoWC" },
+    { CK_RETAIL,        L"正式服" },
+    { CK_FOREVER,       L"无限服" },
+    { CK_CLASSIC_TITAN, L"时光服" },
+    { CK_CLASSIC,       L"熊猫人怀旧" },
+    { CK_ANNIVERSARY,   L"周年服" },
+    { CK_CLASSIC_ERA,   L"经典旧世" },
 };
 static const ClientMeta *MetaForKind(ClientKind k) {
     for (int i = 0; i < (int)(sizeof(g_metaClients) / sizeof(g_metaClients[0])); i++)
         if (g_metaClients[i].kind == k) return &g_metaClients[i];
     return NULL;
 }
-// 经典系（WoWC 家族）：战网 --exec 的 WoWC 只是切到经典家族，不直接启动
-// 具体版本，必须由用户在战网启动器里选版本后点「进入游戏」。
-static BOOL IsClassicFamily(ClientKind k) {
-    return k == CK_CLASSIC_TITAN || k == CK_CLASSIC || k == CK_ANNIVERSARY || k == CK_CLASSIC_ERA;
-}
-
 // 快速进程枚举：NtQuerySystemInformation(SystemProcessInformation) 单次系统调用，
 // 比 Toolhelp 快一个数量级，适合 100ms 级轮询。布局只取到 UniqueProcessId（x64）。
 typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNI_STR;
@@ -432,141 +423,6 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
     DWORD sz = cap;
     BOOL ok = QueryFullProcessImageNameW(h.get(), 0, buf, &sz);
     return ok ? (int)sz : 0;
-}
-
-static wchar_t g_wowPath[1024] = L"";
-static wchar_t g_wowPathForever[1024] = L"";
-static ClientKind g_launchTarget = CK_RETAIL;  // 启动菜单当前选中的客户端
-
-static BOOL TryWowUnder(const wchar_t *dir, const wchar_t *product, const wchar_t *exe, wchar_t *out) {
-    wchar_t cand[1200];
-    swprintf(cand, 1200, L"%ls\\%ls\\%ls", dir, product, exe);
-    if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES) {
-        wcscpy(out, cand);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static BOOL ScanInstalledKeysFor(HKEY root, const wchar_t *sub, const wchar_t *product, const wchar_t *exe, wchar_t *out) {
-    HKEY k;
-    if (RegOpenKeyExW(root, sub, 0, KEY_READ | KEY_ENUMERATE_SUB_KEYS, &k) != ERROR_SUCCESS) return FALSE;
-    const RegistryKey key(k);
-    wchar_t name[256];
-    DWORD idx = 0;
-    for (;;) {
-        DWORD sz = 256;
-        if (RegEnumKeyExW(k, idx++, name, &sz, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
-        HKEY sk;
-        if (RegOpenKeyExW(k, name, 0, KEY_READ, &sk) != ERROR_SUCCESS) continue;
-        const RegistryKey subkey(sk);
-        wchar_t inst[1024] = L"";
-        DWORD isz = sizeof(inst);
-        if (RegQueryValueExW(sk, L"InstallLocation", NULL, NULL, (BYTE*)inst, &isz) == ERROR_SUCCESS && inst[0]) {
-            if (TryWowUnder(inst, product, exe, out)) return TRUE;
-        }
-        isz = sizeof(inst);
-        if (RegQueryValueExW(sk, L"InstallPath", NULL, NULL, (BYTE*)inst, &isz) == ERROR_SUCCESS && inst[0]) {
-            if (TryWowUnder(inst, product, exe, out)) return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-static BOOL ScanSiblingsFor(const wchar_t *knownWowPath, const wchar_t *product, const wchar_t *exe, wchar_t *out) {
-    wchar_t dir[1024];
-    wcscpy(dir, knownWowPath);
-    wchar_t *s = wcsrchr(dir, L'\\'); if (!s) return FALSE; *s = 0;
-    s = wcsrchr(dir, L'\\'); if (!s) return FALSE; *s = 0;
-    s = wcsrchr(dir, L'\\'); if (!s) return FALSE; *s = 0;
-    wchar_t pat[1300];
-    swprintf(pat, 1300, L"%ls\\*", dir);
-    WIN32_FIND_DATAW fd;
-    const FindHandle hf(FindFirstFileW(pat, &fd));
-    if (hf.get() == INVALID_HANDLE_VALUE) return FALSE;
-    BOOL found = FALSE;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            wchar_t sub[1400];
-            swprintf(sub, 1400, L"%ls\\%ls", dir, fd.cFileName);
-            if (TryWowUnder(sub, product, exe, out)) { found = TRUE; break; }
-        }
-    } while (FindNextFileW(hf.get(), &fd));
-    return found;
-}
-
-static void DetectWowPath(void) {
-    g_wowPath[0] = 0;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t buf[1024];
-        if (GetProcessPath(pids[i], buf, 1024) && KindFromPath(buf) == CK_RETAIL && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-            wcscpy(g_wowPath, buf);
-            return;
-        }
-    }
-    if (ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Blizzard Entertainment", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Blizzard Entertainment", L"_retail_", L"Wow.exe", g_wowPath)) {
-        return;
-    }
-    if (g_wowPathForever[0]) ScanSiblingsFor(g_wowPathForever, L"_retail_", L"Wow.exe", g_wowPath);
-}
-
-static void DetectWowPathForever(void) {
-    g_wowPathForever[0] = 0;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t buf[1024];
-        if (GetProcessPath(pids[i], buf, 1024) && KindFromPath(buf) == CK_FOREVER && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-            wcscpy(g_wowPathForever, buf);
-            return;
-        }
-    }
-    if (ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Blizzard Entertainment", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Blizzard Entertainment", L"_forever_", L"Wow.exe", g_wowPathForever)) {
-        return;
-    }
-    DetectWowPath();
-    if (g_wowPath[0]) ScanSiblingsFor(g_wowPath, L"_forever_", L"Wow.exe", g_wowPathForever);
-}
-
-// 通用客户端路径检测（经典旧世/周年服/时光服/怀旧服）：运行中进程 → 注册表 → 同级安装目录
-static BOOL DetectClientPath(ClientKind kind, wchar_t *out, int cap) {
-    const ClientMeta *cm = MetaForKind(kind);
-    out[0] = 0;
-    if (!cm) return FALSE;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t buf[1024];
-        if (GetProcessPath(pids[i], buf, 1024) && KindFromPath(buf) == kind && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-            wcsncpy(out, buf, cap - 1); out[cap - 1] = 0;
-            return TRUE;
-        }
-    }
-    if (ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Blizzard Entertainment", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Blizzard Entertainment", cm->dir, cm->exe, out)) {
-        return TRUE;
-    }
-    wchar_t base[1024] = L"";
-    DetectWowPath();
-    if (g_wowPath[0]) wcscpy(base, g_wowPath);
-    if (!base[0]) {
-        DetectWowPathForever();
-        if (g_wowPathForever[0]) wcscpy(base, g_wowPathForever);
-    }
-    return base[0] && ScanSiblingsFor(base, cm->dir, cm->exe, out);
 }
 
 // ---- 反和谐: overrideArchive 默认值锁定 ----
@@ -931,10 +787,12 @@ static bool PatchUncensor(const PinJob& job) {
     const auto kind = KindFromPath(path);
     const auto* fallback = OffForKind(kind);
     if (!fallback) return false;
-    if (AgeMs(created) >= PATCH_ACTIVE_MS) {
+    const auto initialAge = AgeMs(created);
+    if (initialAge >= PATCH_ACTIVE_MS) {
         AntiSetKind(kind, 5);
         return false;
     }
+    const auto end = GetTickCount64() + (PATCH_ACTIVE_MS - initialAge);
 
     wchar_t portal[32]{};
     const bool knownPortal = ReadWtfPortal(path, portal, std::size(portal));
@@ -968,13 +826,14 @@ static bool PatchUncensor(const PinJob& job) {
 
     std::expected<ResolvedOffsets, ScanError> scanned = std::unexpected(ScanError::unreadable);
     std::uintptr_t base = 0;
-    const auto scanEnd = GetTickCount64() + 2500;
+    const auto scanEnd = std::min(GetTickCount64() + 2500, end);
     const MemoryReader read = [&](auto address, auto bytes) {
-        return ReadMemory(reader.get(), address, bytes.data(), bytes.size());
+        return g_thrRunning && GetTickCount64() < end &&
+               ReadMemory(reader.get(), address, bytes.data(), bytes.size());
     };
     try {
         do {
-            if (!g_thrRunning) return false;
+            if (!g_thrRunning || GetTickCount64() >= end) return false;
             base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
             if (base) scanned = ScanOffsets(read, base, *fallback, std::span(fileHeaders).first(headerSize));
             if (scanned) break;
@@ -997,7 +856,7 @@ static bool PatchUncensor(const PinJob& job) {
         return false;
     }
     const auto elapsed = AgeMs(created);
-    if (elapsed >= PATCH_ACTIVE_MS) {
+    if (GetTickCount64() >= end) {
         AntiSetKind(kind, 5);
         return false;
     }
@@ -1014,7 +873,6 @@ static bool PatchUncensor(const PinJob& job) {
 
     // Keep service-object reads and writes off the startup byte writer.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    const auto end = GetTickCount64() + (PATCH_ACTIVE_MS - elapsed);
     std::atomic_bool ambiguousService{false};
     bool serviceSynchronized = false;
     std::jthread service;
@@ -1201,26 +1059,35 @@ static bool WritableRegion(const MEMORY_BASIC_INFORMATION& page) {
 struct LocaleRange {
     std::uintptr_t address;
     std::size_t size;
+    std::size_t begin;
+    std::size_t end;
 };
 
-static std::expected<LocalePlan, LocaleResult> FindLocalePlan(HANDLE process, ULONGLONG deadline) {
+static constexpr std::size_t localeChunkSize = 4 * 1024 * 1024;
+static constexpr std::size_t localeContextSize = 0x100;
+static constexpr std::size_t localeBufferSize = localeChunkSize + 2 * localeContextSize;
+
+static std::expected<LocalePlan, LocaleResult> FindLocalePlan(
+    HANDLE process, ULONGLONG deadline, std::uintptr_t focusedAddress = 0, std::span<BYTE> focusBuffer = {}) {
     std::vector<LocaleRange> ranges;
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const auto maxAddr = reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress);
-    for (std::uintptr_t addr = 0; addr <= maxAddr;) {
+    constexpr std::uintptr_t focusRadius = 0x1000000;
+    const auto lo = focusedAddress > focusRadius ? focusedAddress - focusRadius : 0;
+    const auto hi = focusedAddress ? std::min(focusedAddress + focusRadius, maxAddr + 1) : maxAddr + 1;
+    for (auto addr = lo; addr < hi;) {
+        if (!g_thrRunning || GetTickCount64() >= deadline) return std::unexpected(LocaleResult::stopped);
         MEMORY_BASIC_INFORMATION page{};
         if (VirtualQueryEx(process, reinterpret_cast<const void*>(addr), &page, sizeof(page)) != sizeof(page))
             return std::unexpected(LocaleResult::unreadable);
         const auto start = reinterpret_cast<std::uintptr_t>(page.BaseAddress);
-        if (WritableRegion(page)) ranges.push_back({start, page.RegionSize});
-        if (!page.RegionSize || start + page.RegionSize <= addr)
-            return std::unexpected(LocaleResult::unreadable);
-        addr = start + page.RegionSize;
+        const auto end = start + page.RegionSize;
+        if (end <= addr) return std::unexpected(LocaleResult::unreadable);
+        if (WritableRegion(page)) ranges.push_back({start, page.RegionSize, addr - start, std::min(end, hi) - start});
+        addr = end;
     }
 
-    constexpr std::size_t chunkSize = 4 * 1024 * 1024;
-    constexpr std::size_t context = 0x100;
     std::atomic_size_t next{};
     std::atomic_bool ambiguous{false}, unreadable{false};
     std::mutex matches;
@@ -1230,19 +1097,23 @@ static std::expected<LocalePlan, LocaleResult> FindLocalePlan(HANDLE process, UL
         if (slot.address) ambiguous = true;
         else slot = candidate;
     };
-    auto scan = [&] {
+    auto scan = [&](std::span<BYTE> buffer) {
         try {
-            std::vector<BYTE> buffer(chunkSize + 2 * context);
+            std::vector<BYTE> storage;
+            if (buffer.empty()) {
+                storage.resize(localeBufferSize);
+                buffer = storage;
+            }
             while (g_thrRunning && GetTickCount64() < deadline && !ambiguous && !unreadable) {
                 const auto i = next.fetch_add(1);
                 if (i >= ranges.size()) break;
-                const auto [address, length] = ranges[i];
-                for (std::size_t off = 0; off < length && GetTickCount64() < deadline &&
-                     g_thrRunning && !ambiguous && !unreadable; off += chunkSize) {
-                    const auto chunk = std::min(chunkSize, length - off);
-                    const auto lo = off > context ? off - context : 0;
-                    const auto hi = off + chunk + std::min(context, length - off - chunk);
-                    const auto bytes = std::span(buffer).first(hi - lo);
+                const auto [address, length, begin, endOffset] = ranges[i];
+                for (auto off = begin; off < endOffset && GetTickCount64() < deadline &&
+                     g_thrRunning && !ambiguous && !unreadable; off += localeChunkSize) {
+                    const auto chunk = std::min(localeChunkSize, endOffset - off);
+                    const auto lo = off > localeContextSize ? off - localeContextSize : 0;
+                    const auto hi = off + chunk + std::min(localeContextSize, length - off - chunk);
+                    const auto bytes = buffer.first(hi - lo);
                     if (!ReadMemory(process, address + lo, bytes.data(), bytes.size())) {
                         unreadable = true;
                         break;
@@ -1256,7 +1127,8 @@ static std::expected<LocalePlan, LocaleResult> FindLocalePlan(HANDLE process, UL
                         const auto at = static_cast<std::size_t>(anchor - bytes.data());
                         const auto entry = address + lo + at;
                         DWORD value{};
-                        if (MatchLocale(bytes, at, false, value)) record(plan.raw, {entry, address, length});
+                        if (!focusedAddress && MatchLocale(bytes, at, false, value))
+                            record(plan.raw, {entry, address, length});
                         if (entry % alignof(DWORD) == 0 && MatchLocale(bytes, at, true, value))
                             record(plan.parsed, {entry, address, length});
                     }
@@ -1266,21 +1138,58 @@ static std::expected<LocalePlan, LocaleResult> FindLocalePlan(HANDLE process, UL
             unreadable = true;
         }
     };
-    {
+    if (focusedAddress) {
+        scan(focusBuffer);
+    } else {
         const auto count = std::min<std::size_t>(ranges.size(), 8);
         std::vector<std::jthread> workers;
         workers.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) workers.emplace_back(scan);
+        for (std::size_t i = 0; i < count; ++i) workers.emplace_back(scan, std::span<BYTE>{});
     }
     if (ambiguous) return std::unexpected(LocaleResult::ambiguous);
     if (!g_thrRunning || GetTickCount64() >= deadline) return std::unexpected(LocaleResult::stopped);
     if (unreadable) return std::unexpected(LocaleResult::unreadable);
-    if (!plan.parsed.address) return std::unexpected(LocaleResult::no_match);
     return plan;
 }
 
 struct FullScanJob { DWORD pid; ULONGLONG start; DWORD target; };
 static bool g_fullScanBusy = false;
+static int g_focusScans = 0;
+static int g_scanTurn = 0;
+
+static void ScheduleLocaleScan();
+
+struct FocusScanJob { DWORD pid; ULONGLONG start; std::uintptr_t address; };
+
+static DWORD WINAPI FocusScanThread(LPVOID parameter) {
+    const std::unique_ptr<FocusScanJob> job(static_cast<FocusScanJob*>(parameter));
+    const WinHandle reader(OpenProcess(readAccess, FALSE, job->pid));
+    const auto age = AgeMs(job->start);
+    bool found = false;
+    if (reader && StartTime(reader.get()) == job->start && age < PATCH_ACTIVE_MS) {
+        const auto deadline = GetTickCount64() + std::min<ULONGLONG>(PATCH_ACTIVE_MS - age, 5000);
+        try {
+            std::vector<BYTE> buffer(localeBufferSize);
+            while (g_thrRunning && GetTickCount64() < deadline && ImageReady(job->pid, job->start)) {
+                const auto plan = FindLocalePlan(reader.get(), deadline, job->address, buffer);
+                found = plan ? plan->parsed.address != 0 : plan.error() == LocaleResult::ambiguous;
+                if (found || WaitForSingleObject(reader.get(), 20) != WAIT_TIMEOUT) break;
+            }
+        } catch (const std::bad_alloc&) {
+            // The next full scan can retry if the process is still in its startup window.
+        }
+    }
+    const std::lock_guard lock(g_patchCS);
+    --g_focusScans;
+    for (auto& target : std::span(g_targets).first(g_targetCount)) {
+        if (target.pid != job->pid || target.startTime != job->start) continue;
+        target.focusActive = false;
+        if (found) target.lastScan = 0;
+        break;
+    }
+    if (found) ScheduleLocaleScan();
+    return 0;
+}
 
 static std::optional<DWORD> ReadLocaleCandidate(HANDLE process, const LocaleCandidate& candidate, bool parsed) {
     const auto offset = candidate.address - candidate.region;
@@ -1295,7 +1204,7 @@ static std::optional<DWORD> ReadLocaleCandidate(HANDLE process, const LocaleCand
     return value;
 }
 
-static LocaleResult ApplyLocale(const FullScanJob& job) {
+static LocaleResult ApplyLocale(const FullScanJob& job, std::uintptr_t& rawAddress) {
     const WinHandle reader(OpenProcess(readAccess, FALSE, job.pid));
     if (!reader || StartTime(reader.get()) != job.start) return LocaleResult::stopped;
     const auto age = AgeMs(job.start);
@@ -1303,6 +1212,10 @@ static LocaleResult ApplyLocale(const FullScanJob& job) {
     const auto deadline = GetTickCount64() + (PATCH_ACTIVE_MS - age);
     const auto plan = FindLocalePlan(reader.get(), deadline);
     if (!plan) return plan.error();
+    if (!plan->parsed.address) {
+        rawAddress = plan->raw.address;
+        return LocaleResult::no_match;
+    }
 
     const WinHandle writer(OpenProcess(writeAccess, FALSE, job.pid));
     if (!writer || StartTime(writer.get()) != job.start) return LocaleResult::unreadable;
@@ -1323,9 +1236,10 @@ static LocaleResult ApplyLocale(const FullScanJob& job) {
 
 static DWORD WINAPI FullScanThread(LPVOID parameter) {
     const std::unique_ptr<FullScanJob> job(static_cast<FullScanJob*>(parameter));
+    std::uintptr_t rawAddress = 0;
     LocaleResult result;
     try {
-        result = ApplyLocale(*job);
+        result = ApplyLocale(*job, rawAddress);
     } catch (const std::exception&) {
         result = LocaleResult::unreadable;
     }
@@ -1346,186 +1260,124 @@ static DWORD WINAPI FullScanThread(LPVOID parameter) {
         }
         target.lastResult = result;
         target.parsedDone = result == LocaleResult::applied;
+        if (rawAddress && rawAddress != target.focusedAddress && g_thrRunning && AgeMs(job->start) < PATCH_ACTIVE_MS) {
+            // A nearby match triggers a full uniqueness check before either copy can be written.
+            auto focus = std::unique_ptr<FocusScanJob>(new (std::nothrow) FocusScanJob{job->pid, job->start, rawAddress});
+            if (focus && StartWorker(FocusScanThread, focus.get())) {
+                focus.release();
+                target.focusedAddress = rawAddress;
+                target.focusActive = true;
+                ++g_focusScans;
+            }
+        }
         break;
     }
+    ScheduleLocaleScan();
     return 0;
 }
 
-static int TakePendingTarget(DWORD pid, int *target) {
-    for (int i = 0; i < g_pendingN; i++) {
-        if (g_pending[i].pid == pid) {
-            *target = g_pending[i].target;
-            g_pending[i] = g_pending[--g_pendingN];
-            return 1;
+// Called with g_patchCS held to serialize full scans across clients.
+static void ScheduleLocaleScan() {
+    if (g_fullScanBusy || !g_thrRunning) return;
+    const auto now = GetTickCount64();
+    for (int offset = 0; offset < g_targetCount; ++offset) {
+        const int i = (g_scanTurn + offset) % g_targetCount;
+        auto& target = g_targets[i];
+        if (!target.target || target.parsedDone || target.focusActive || target.lastResult == LocaleResult::ambiguous ||
+            AgeMs(target.startTime) >= PATCH_ACTIVE_MS || (target.lastScan && now - target.lastScan < 1000) ||
+            !ImageReady(target.pid, target.startTime))
+            continue;
+        target.lastScan = now;
+        auto job = std::unique_ptr<FullScanJob>(
+            new (std::nothrow) FullScanJob{target.pid, target.startTime, static_cast<DWORD>(*target.target)});
+        if (job && StartWorker(FullScanThread, job.get())) {
+            job.release();
+            g_fullScanBusy = true;
+            g_scanTurn = (i + 1) % g_targetCount;
+            break;
         }
     }
-    return 0;
 }
-static void ExpirePending(void) {
-    ULONGLONG now = GetTickCount64();
-    int w = 0;
-    for (int i = 0; i < g_pendingN; i++) {
-        if (now - g_pending[i].time < 60000) g_pending[w++] = g_pending[i];
-    }
-    g_pendingN = w;
-}
-// 初始化/重置一个扫描目标（新进程或 pid 复用）。quiet = 非国服门户。
-static void ResetTarget(int slot, DWORD pid, ULONGLONG st) {
-    int pendingTarget;
-    g_targets[slot].pid = pid;
-    g_targets[slot].startTime = st;
-    g_targets[slot].target = TakePendingTarget(pid, &pendingTarget) ? pendingTarget : TargetForProcess(st);
-    g_targets[slot].lastScan = 0;
-    g_targets[slot].parsedDone = FALSE;
-    g_targets[slot].lastResult = LocaleResult::pending;
-    wchar_t pp[1024], po[32] = L"";
-    g_targets[slot].quiet = GetProcessPath(pid, pp, 1024) &&
-        ReadWtfPortal(pp, po, 32) && _wcsicmp(po, L"CN") != 0;
-    if (g_targets[slot].quiet) PinLog("locale quiet portal=%ls pid=%lu", po, (unsigned long)pid);
-}
+
 static void PatchAll(void) {
     const std::lock_guard lock(g_patchCS);
-    DWORD all[16];
-    int na = FindProcesses(IsWowName, all, 16);
-    DWORD pids[16];
-    int n = 0;
-    BOOL anyRetail = FALSE;
-    BOOL anyOther = FALSE;
-    BOOL anyOtherReady = FALSE;
+    DWORD pids[MAX_PROC];
+    ULONGLONG starts[MAX_PROC];
+    const int count = FindProcesses(IsWowName, pids, MAX_PROC, starts);
+
+    int alive = 0;
+    for (const auto& target : std::span(g_targets).first(g_targetCount)) {
+        for (int i = 0; i < count; ++i) {
+            if (target.pid != pids[i] || target.startTime != starts[i]) continue;
+            g_targets[alive++] = target;
+            break;
+        }
+    }
+    g_targetCount = alive;
+
+    BOOL anyRetail = FALSE, anyRetailLocale = FALSE, anyOther = FALSE, anyOtherReady = FALSE;
+    BOOL localeExpired = FALSE;
     ClientKind otherKind = CK_RETAIL;
-    // 界面修复只针对正式服（_retail_），且载入界面跟着语言走：textLocale=zhCN 才修。
-    // 美服简体客户端同样是 7.0 载入图，也需要修复；非 zhCN 正式服只做反和谐。
-    for (int i = 0; i < na; i++) {
-        // 已处理过的进程不再读路径/WTF：只监视有没有新的客户端启动。
-        BOOL known = FALSE;
-        for (int j = 0; j < g_targetCount; j++) if (g_targets[j].pid == all[i]) { known = TRUE; break; }
-        if (!known)
-            for (int j = 0; j < g_doneN; j++) if (g_done[j] == all[i]) { known = TRUE; break; }
-        if (known) {
-            anyRetail = TRUE;
-            pids[n++] = all[i];
+    for (int i = 0; i < count; ++i) {
+        if (std::ranges::any_of(std::span(g_targets).first(g_targetCount), [&](const auto& target) {
+                return target.pid == pids[i] && target.startTime == starts[i];
+            })) {
+            anyRetail = anyRetailLocale = TRUE;
             continue;
         }
         wchar_t path[1024];
-        BOOL have = GetProcessPath(all[i], path, 1024);
-        ClientKind kind = have ? KindFromPath(path) : CK_RETAIL;
-        if (kind == CK_RETAIL) {
+        if (!GetProcessPath(pids[i], path, std::size(path))) {
             anyRetail = TRUE;
-        } else if (kind != CK_FOREVER) {
-            anyOther = TRUE;  // 经典系：界面修复只做正式服
-            if (MetaForKind(kind)) { anyOtherReady = TRUE; otherKind = kind; }
             continue;
         }
-        if (kind != CK_RETAIL) continue;
-        if (!have) continue;
-        {
-            wchar_t tl[32] = L"";
-            if (!ReadWtfValue(path, "SET textLocale", tl, 32) || _wcsicmp(tl, L"zhCN") != 0) {
-                static ULONGLONG lastSkipLog = 0;
-                ULONGLONG nowt = GetTickCount64();
-                if (nowt - lastSkipLog > 10000) {
-                    lastSkipLog = nowt;
-                    PinLog("locale skip textLocale=%ls pid=%lu", tl, (unsigned long)all[i]);
+        const auto kind = KindFromPath(path);
+        if (kind != CK_RETAIL) {
+            if (kind != CK_FOREVER) {
+                anyOther = TRUE;
+                if (MetaForKind(kind)) {
+                    anyOtherReady = TRUE;
+                    otherKind = kind;
                 }
-                continue;
             }
+            continue;
         }
-        pids[n++] = all[i];
+        anyRetail = TRUE;
+        wchar_t locale[32]{};
+        if (!ReadWtfValue(path, "SET textLocale", locale, std::size(locale)) || _wcsicmp(locale, L"zhCN"))
+            continue;
+        anyRetailLocale = TRUE;
+        const auto start = starts[i];
+        if (!start) continue;
+        if (AgeMs(start) >= PATCH_ACTIVE_MS) {
+            g_targets[g_targetCount++] = {pids[i], start, std::nullopt};
+            continue;
+        }
+        LogMsg(L"检测到游戏进程 (pid %lu)", pids[i]);
+        g_targets[g_targetCount++] = {pids[i], start, TargetForProcess(start)};
+        PinOnce(pids[i]);
     }
+
+    ScheduleLocaleScan();
+
+    int lastVal = 11, jackpot = 0;
+    BOOL localeDone = FALSE;
+    bool localeAmbiguous = false;
+    for (const auto& target : std::span(g_targets).first(g_targetCount)) {
+        if (target.lastResult == LocaleResult::ambiguous) localeAmbiguous = true;
+        if (target.parsedDone) localeDone = TRUE;
+        else if (AgeMs(target.startTime) >= PATCH_ACTIVE_MS) localeExpired = TRUE;
+        if (!target.target) continue;
+        if (target.target == 6) jackpot = 1;
+        else if (target.target == 2) jackpot = 2;
+        else if (target.target == 1) jackpot = 3;
+        lastVal = *target.target;
+    }
+    g_gameRunning = count > 0;
+    g_retailRunning = anyRetailLocale;
     g_retailAny = anyRetail;
     g_otherClient = anyOther;
     g_otherReady = anyOtherReady;
-    g_otherKind = (int)otherKind;
-    if (n == 0) {
-        g_gameRunning = na > 0;
-        g_retailRunning = FALSE;
-        g_localeAmbiguous = false;
-        g_targetCount = 0;
-        g_doneN = 0;
-        return;
-    }
-    g_gameRunning = TRUE;
-    g_retailRunning = TRUE;
-    ExpirePending();
-    int w = 0;
-    for (int i = 0; i < g_targetCount; i++) {
-        BOOL alive = FALSE;
-        for (int j = 0; j < n; j++) if (g_targets[i].pid == pids[j]) { alive = TRUE; break; }
-        if (alive) g_targets[w++] = g_targets[i];
-    }
-    g_targetCount = w;
-    w = 0;
-    for (int i = 0; i < g_doneN; i++) {
-        BOOL alive = FALSE;
-        for (int j = 0; j < n; j++) if (g_done[i] == pids[j]) { alive = TRUE; break; }
-        if (alive) g_done[w++] = g_done[i];
-    }
-    g_doneN = w;
-    for (int i = 0; i < n; i++) {
-        ULONGLONG st = GetProcStartTime(pids[i]);
-        // 启动已超过 2 分钟窗口的客户端：不再扫描、不再写，直接放手。
-        // （重启 patcher 时已在游戏中的进程就属于这一类。）
-        if (st) {
-            if (AgeMs(st) >= PATCH_ACTIVE_MS) {
-                BOOL doneAlready = FALSE;
-                for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { doneAlready = TRUE; break; }
-                if (!doneAlready && g_doneN < MAX_PROC) {
-                    g_done[g_doneN++] = pids[i];
-                    PinLog("skip old process pid=%lu", (unsigned long)pids[i]);
-                }
-                continue;
-            }
-        }
-        int j;
-        for (j = 0; j < g_targetCount; j++) if (g_targets[j].pid == pids[i]) break;
-        if (j == g_targetCount) {
-            if (g_targetCount < MAX_PROC) {
-                // pid 被新进程复用时清掉旧的 done 记录，否则新进程会被误跳过
-                for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
-                LogMsg(L"检测到游戏进程 (pid %lu)", (unsigned long)pids[i]);
-                ResetTarget(g_targetCount, pids[i], st);
-                g_targetCount++;
-                PinOnce(pids[i]);
-            }
-        } else if (g_targets[j].startTime != st) {
-            ResetTarget(j, pids[i], st);
-            PinOnce(pids[i]);
-            for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
-        }
-    }
-    int lastVal = 11, jackpot = 0;
-    BOOL localeDone = FALSE, localeExpired = FALSE;
-    bool localeAmbiguous = false;
-    for (int i = 0; i < g_targetCount; i++) {
-        BOOL done = FALSE;
-        for (int d = 0; d < g_doneN; d++) if (g_done[d] == g_targets[i].pid) { done = TRUE; break; }
-        auto& target = g_targets[i];
-        const auto age = AgeMs(target.startTime);
-        if (!done && target.startTime) {
-            const auto now = GetTickCount64();
-            const bool expired = age >= PATCH_ACTIVE_MS || (target.quiet && target.parsedDone && age > 25000);
-            if (expired || target.lastResult == LocaleResult::ambiguous) {
-                if (g_doneN < MAX_PROC) g_done[g_doneN++] = target.pid;
-                done = TRUE;
-            } else if (!g_fullScanBusy && (!target.lastScan || now - target.lastScan >= (age < 15000 ? 1000 : 15000)) &&
-                       ImageReady(target.pid, target.startTime)) {
-                target.lastScan = now;
-                auto job = std::unique_ptr<FullScanJob>(
-                    new (std::nothrow) FullScanJob{target.pid, target.startTime, static_cast<DWORD>(target.target)});
-                if (job && StartWorker(FullScanThread, job.get())) {
-                    job.release();
-                    g_fullScanBusy = true;
-                }
-            }
-        }
-        if (target.lastResult == LocaleResult::ambiguous) localeAmbiguous = true;
-        if (target.parsedDone) localeDone = TRUE;
-        else if (done && age >= PATCH_ACTIVE_MS) localeExpired = TRUE;
-        if (g_targets[i].target == 6) jackpot = 1;
-        else if (g_targets[i].target == 2) jackpot = 2;
-        else if (g_targets[i].target == 1) jackpot = 3;
-        lastVal = g_targets[i].target;
-    }
+    g_otherKind = static_cast<int>(otherKind);
     g_lastValue = lastVal;
     g_localeDone = localeDone;
     g_localeAmbiguous = localeAmbiguous;
@@ -1573,7 +1425,7 @@ static bool AutoExitReady() {
         progress[i] = localeApplied || (pin != pins.end() && pin->applied) ?
             ClientPatchProgress::applied : ClientPatchProgress::finished;
     }
-    return ShouldAutoExit(std::span(progress).first(count), g_fullScanBusy);
+    return ShouldAutoExit(std::span(progress).first(count), g_fullScanBusy || g_focusScans != 0);
 }
 
 static constexpr wchar_t SETTINGS_KEY[] = L"Software\\CNWoWPatcher";
@@ -1626,7 +1478,7 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
     GetWindowTextW(h, cur, 256);
     if (wcscmp(cur, s) != 0) SetWindowTextW(h, s);
 }
-// 不做运行期校验：补丁只在进程启动后的 2 分钟窗口内有效，
+// 不做运行期校验：补丁只在进程启动后的 10 秒窗口内有效，
 // 窗口外的进程完全放手，只保留新进程监视。
 static DWORD WINAPI PollThread(LPVOID) {
     while (g_thrRunning) {
@@ -1675,17 +1527,11 @@ static void UpdateUI(void) {
     BOOL bnet = bnetCached;
     SetTextIfChanged(g_lblBnet, bnet ? L"战网：运行中" : L"战网：未运行");
     SetDot(g_dotBnet, &g_bnetColor, bnet ? COL_GREEN : COL_GRAY);
-    // 经典系必须从战网启动：按钮画成禁用样式（左键点会弹提示），但保持窗口
-    // 启用——真禁用会让右键切换客户端的菜单也收不到鼠标消息，直接锁死。
-    BOOL classicTarget = IsClassicFamily(g_launchTarget);
-    if (classicTarget) {
-        SetTextIfChanged(g_lblHint, L"请从战网启动（版本在战网启动器里选择）");
-        g_hintColor = COL_GOLD;
-    } else if (bnet) {
+    if (bnet) {
         SetTextIfChanged(g_lblHint, L"多开/重开后若未生效，请反馈");
         g_hintColor = COL_GOLD;
     } else {
-        SetTextIfChanged(g_lblHint, L"⚠ 战网未运行，仅可查看登录界面");
+        SetTextIfChanged(g_lblHint, L"请通过战网启动游戏");
         g_hintColor = COL_ORANGE;
     }
     if (g_gameRunning) {
@@ -1850,7 +1696,6 @@ static void RefreshLog(void) {
 }
 
 static void ShowChaosMenu(HWND h);
-static void ShowLaunchMenu(HWND h);
 
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
@@ -1859,10 +1704,6 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (h == g_btnStart) {
-        if (m == WM_RBUTTONUP || m == WM_CONTEXTMENU) {
-            ShowLaunchMenu(h);
-            return 0;
-        }
         if (m == WM_MOUSEMOVE) {
             if (!g_btnHover) {
                 g_btnHover = TRUE;
@@ -1945,106 +1786,16 @@ static BOOL FindBattleNetPath(wchar_t *out, int cap) {
 }
 // 走战网的命令行启动（--exec="launch <product>"，带登录会话）。
 // 成功返回 TRUE；战网不存在或启动失败返回 FALSE，由调用方回退直接启动。
-static BOOL LaunchViaBattleNet(const wchar_t *product, const wchar_t *label) {
+static void OpenBattleNet(void) {
     wchar_t bn[1024];
-    if (!FindBattleNetPath(bn, 1024)) return FALSE;
-    wchar_t cmd[1200];
-    swprintf(cmd, 1200, L"\"%ls\" --exec=\"launch %ls\"", bn, product);
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        const WinHandle thread(pi.hThread), process(pi.hProcess);
-        LogMsg(L"已通过战网启动%ls", label);
-        return TRUE;
-    }
-    LogMsg(L"战网启动失败，回退直接启动");
-    return FALSE;
-}
-static void LaunchGameEx(const wchar_t *path, const wchar_t *label) {
-    if (path[0] == 0) {
-        MessageBoxW(g_hwnd, L"找不到游戏，请先启动一次游戏。\n（未检测到运行中的 Wow.exe，注册表也无安装记录）", L"错误", MB_ICONWARNING);
+    if (!FindBattleNetPath(bn, 1024)) {
+        MessageBoxW(g_hwnd, L"找不到战网，请确认已安装 Battle.net。", L"错误", MB_ICONWARNING);
         return;
     }
-    int launchTarget = TargetForMode();
-    wchar_t cmd[1100];
-    swprintf(cmd, 1100, L"\"%ls\"", path);
-    wchar_t dir[1024]; wcscpy(dir, path);
-    wchar_t *slash = wcsrchr(dir, L'\\'); if (slash) *slash = 0;
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
-        const WinHandle thread(pi.hThread), process(pi.hProcess);
-        const std::lock_guard lock(g_patchCS);
-        if (g_pendingN < MAX_PROC) {
-            g_pending[g_pendingN].pid = pi.dwProcessId;
-            g_pending[g_pendingN].target = launchTarget;
-            g_pending[g_pendingN].time = GetTickCount64();
-            g_pendingN++;
-        }
-        LogMsg(L"启动%ls: %ls", label, path);
-    } else {
-        MessageBoxW(g_hwnd, L"启动失败", L"错误", MB_ICONERROR);
-    }
-}
-static void LaunchGame(void) {
-    DetectWowPath();
-    // 正式服优先走战网 --exec（带登录会话）；注意产品名是首字母大写的 WoW，
-    // 小写 wow 不会被战网识别（实测只会打开战网、不拉游戏）。
-    if (LaunchViaBattleNet(L"WoW", L"正式服")) return;
-    LaunchGameEx(g_wowPath, L"正式服");
-}
-static void LaunchClient(ClientKind kind) {
-    const ClientMeta *cm = MetaForKind(kind);
-    if (!cm) return;
-    if (kind == CK_RETAIL) { LaunchGame(); return; }
-    if (IsClassicFamily(kind)) {
-        // 经典系共用 WoWC 启动名，它只切家族不启动具体版本，必须走战网界面
-        MessageBoxW(g_hwnd, L"请从战网启动。\n\n具体版本在战网启动器里选择后，点「进入游戏」。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    wchar_t path[1024] = L"";
-    if (kind == CK_FOREVER) {
-        DetectWowPathForever();
-        wcscpy(path, g_wowPathForever);
-    } else {
-        DetectClientPath(kind, path, 1024);
-    }
-    // 已实测过战网启动名的客户端（无限服 WoWF）走 --exec，带登录会话；
-    // 其余产品名未验证，写错会静默失败，直接拉起 exe 更可靠。
-    if (cm->bnLaunch && LaunchViaBattleNet(cm->bnLaunch, cm->label)) return;
-    if (!path[0]) {
-        wchar_t msg[256];
-        swprintf(msg, 256, L"找不到%ls，请先启动一次游戏。", cm->label);
-        MessageBoxW(g_hwnd, msg, L"错误", MB_ICONWARNING);
-        return;
-    }
-    LaunchGameEx(path, cm->label);
-}
-static void ShowLaunchMenu(HWND h) {
-    POINT pt;
-    GetCursorPos(&pt);
-    HMENU m = CreatePopupMenu();
-    int count = (int)(sizeof(g_metaClients) / sizeof(g_metaClients[0]));
-    for (int i = 0; i < count; i++) {
-        const ClientMeta *cm = &g_metaClients[i];
-        // 已适配的始终显示；其余只在 ini 里填好 4 个 RVA 后出现
-        UINT f = MF_STRING;
-        if ((ClientKind)g_launchTarget == cm->kind) f |= MF_CHECKED;
-        AppendMenuW(m, f, IDM_LAUNCH_BASE + i, cm->label);
-    }
-    SetForegroundWindow(g_hwnd);
-    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
-    DestroyMenu(m);
-    if (cmd >= IDM_LAUNCH_BASE && cmd < IDM_LAUNCH_BASE + count) {
-        ClientKind k = g_metaClients[cmd - IDM_LAUNCH_BASE].kind;
-        g_launchTarget = k;
-        ShowWindow(g_chkChaos, k == CK_RETAIL ? SW_SHOW : SW_HIDE);
-        InvalidateRect(g_btnStart, NULL, TRUE);
-    }
+    if ((INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32)
+        LogMsg(L"已打开战网");
+    else
+        MessageBoxW(g_hwnd, L"打开战网失败", L"错误", MB_ICONERROR);
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2078,7 +1829,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         int bx = (W - 600) / 2;
         if (bx < 10) bx = 10;
-        g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  进入游戏",
+        g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  打开战网",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle.get(), TRUE);
         SetClassLongPtrW(g_btnStart, GCLP_HCURSOR, (LONG_PTR)LoadCursorW(NULL, IDC_HAND));
@@ -2172,18 +1923,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_START_BTN) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
-            // 经典系：按钮画成禁用样式（Windows 层面仍启用，右键菜单才能用）
-            BOOL disabled = IsClassicFamily(g_launchTarget) || (di->itemState & ODS_DISABLED) != 0;
+            BOOL disabled = (di->itemState & ODS_DISABLED) != 0;
             BOOL down = !disabled && (di->itemState & ODS_SELECTED) != 0;
             HBRUSH br = CreateSolidBrush(disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT)));
             FillRect(hdc, &r, br);
             DeleteObject(br);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, disabled ? COL_MUTED : RGB(255,255,255));
-            const ClientMeta *lcm = MetaForKind(g_launchTarget);
-            wchar_t btnText[96];
-            swprintf(btnText, 96, L"▶  进入游戏（%ls）", lcm ? lcm->label : L"正式服");
-            DrawTextW(hdc, btnText, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, L"▶  打开战网", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             return TRUE;
         }
         if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_BNET_DOT || di->CtlID == IDC_STATUS_DOT)) {
@@ -2228,7 +1975,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (LOWORD(wp) == IDC_START_BTN) {
-            LaunchClient(g_launchTarget);
+            OpenBattleNet();
             return 0;
         }
         if (LOWORD(wp) == IDC_CHAOS) {
