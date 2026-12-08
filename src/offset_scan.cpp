@@ -1,4 +1,5 @@
 #include "offset_scan.hpp"
+#include "service_values.hpp"
 
 #include <windows.h>
 #include <Zydis/Zydis.h>
@@ -16,8 +17,6 @@ using Bytes = std::span<const std::uint8_t>;
 
 constexpr char archiveName[] = "overrideArchive";
 constexpr Rva serviceDelta = 0xB8;
-constexpr Rva serviceValueBegin = 0x98;
-constexpr Rva serviceValueEnd = 0x160 - 12;
 constexpr Rva sectionSizeLimit = 0x10000000;
 
 struct PatternByte {

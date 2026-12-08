@@ -9,6 +9,8 @@
 #include <tlhelp32.h>
 #include <winreg.h>
 #include <shellapi.h>
+#include <io.h>
+#include <share.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -24,6 +26,7 @@
 #endif
 #include "auto_exit.hpp"
 #include "offset_scan.hpp"
+#include "pin_log.hpp"
 #include "service_values.hpp"
 #include "win_resources.hpp"
 
@@ -49,7 +52,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.23.0"
+#define APP_VER  L"v1.24.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -470,6 +473,30 @@ static BYTE* FindWowModuleBase(HANDLE process, DWORD pid) {
     return nullptr;
 }
 
+static void TrimPinLog(const wchar_t* path) {
+    // Leave the log alone if another instance currently has it open for writing.
+    const File file(_wfsopen(path, L"r+b", _SH_DENYWR));
+    if (!file || _fseeki64(file.get(), 0, SEEK_END) != 0) return;
+    const auto length = _ftelli64(file.get());
+    if (length <= 0) return;
+    // Leave room for this launch's session marker.
+    const auto bytes = static_cast<std::size_t>(std::min<long long>(length, pinLogMaxBytes - 128));
+    const auto start = length - bytes;
+    try {
+        std::string tail(bytes, '\0');
+        if (_fseeki64(file.get(), start, SEEK_SET) != 0 ||
+            fread(tail.data(), 1, bytes, file.get()) != bytes)
+            return;
+        const auto keep = PinLogKeepOffset(tail, start > 0);
+        if ((!start && !keep) || _fseeki64(file.get(), 0, SEEK_SET) != 0) return;
+        const auto retained = tail.size() - keep;
+        if (fwrite(tail.data() + keep, 1, retained, file.get()) == retained && fflush(file.get()) == 0)
+            _chsize_s(_fileno(file.get()), retained);
+    } catch (const std::bad_alloc&) {
+        // Logging remains available if the history cannot be loaded.
+    }
+}
+
 static void PinLog(const char *fmt, ...) {
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
@@ -479,6 +506,7 @@ static void PinLog(const char *fmt, ...) {
         constexpr wchar_t filename[] = L"cnwow_pin.log";
         if (!len || len + std::size(filename) > MAX_PATH) return static_cast<FILE*>(nullptr);
         wcscpy(path + len, filename);
+        TrimPinLog(path);
         return _wfopen(path, L"a");
     }());
     if (!file) return;
@@ -629,20 +657,23 @@ static bool WritableAddress(HANDLE process, std::uintptr_t address, std::size_t 
            size <= page.RegionSize && address - reinterpret_cast<std::uintptr_t>(page.BaseAddress) <= page.RegionSize - size;
 }
 
-static std::uintptr_t ServiceObject(HANDLE process, std::uintptr_t base, std::uint32_t rva) {
+static std::uintptr_t ServiceObject(HANDLE process, std::uintptr_t base, std::uint32_t rva,
+                                    std::uintptr_t* candidate = nullptr) {
     std::uintptr_t object{};
     constexpr char name[] = "overrideArchive";
     char actual[sizeof(name)]{};
-    if (rva && ReadMemory(process, base + rva, &object, sizeof(object)) && object &&
-        ReadMemory(process, object + 0x88, actual, sizeof(actual)) && !memcmp(actual, name, sizeof(name)))
-        return object;
-    return 0;
+    if (!rva || !ReadMemory(process, base + rva, &object, sizeof(object))) return 0;
+    if (candidate) *candidate = object;
+    return object && ReadMemory(process, object + 0x88, actual, sizeof(actual)) &&
+           std::memcmp(actual, name, sizeof(name)) == 0 ? object : 0;
 }
 
 struct ServiceState {
     std::uintptr_t object{};
+    std::uintptr_t candidate{};
     std::uintptr_t zeroString{};
     std::uint32_t valueOffset{};
+    bool tupleReady{};
     bool allocatedString{};
 };
 
@@ -667,19 +698,52 @@ static std::expected<std::uintptr_t, ServiceLiteralError> SharedServiceZero(HAND
 }
 
 static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
-                                      const ResolvedOffsets& resolved, ServiceState& state) {
+                                      const ResolvedOffsets& resolved, bool fullViews, ServiceState& state) {
     const auto& offsets = resolved.offsets;
-    const auto derived = ServiceObject(process, base, offsets.svc_rva);
-    const auto fallback = ServiceObject(process, base, resolved.fallback_svc_rva);
+    std::uintptr_t primaryCandidate{}, fallbackCandidate{};
+    const auto derived = ServiceObject(process, base, offsets.svc_rva, &primaryCandidate);
+    const auto fallback = ServiceObject(process, base, resolved.fallback_svc_rva, &fallbackCandidate);
     if (derived && fallback && derived != fallback) return ServiceResult::ambiguous;
     const auto object = derived ? derived : fallback;
-    std::array<std::uint32_t, 0x168 / 4> snapshot{};
-    if (!object || !ReadMemory(process, object, snapshot.data(), sizeof(snapshot)))
-        return ServiceResult::pending;
+    state.candidate = object ? object : primaryCandidate ? primaryCandidate : fallbackCandidate;
+    state.tupleReady = false;
     if (state.object != object) {
         state.object = object;
         state.valueOffset = 0;
     }
+    std::array<std::uint32_t, 0x168 / sizeof(std::uint32_t)> snapshot{};
+    if (!object || !ReadMemory(process, object, snapshot.data(), sizeof(snapshot)))
+        return ServiceResult::pending;
+    const auto offset = FindServiceValueOffset(snapshot, state.valueOffset ? state.valueOffset : offsets.svc_value_off);
+    if (!offset)
+        return offset.error() == ServiceValueError::ambiguous ? ServiceResult::ambiguous : ServiceResult::pending;
+    state.valueOffset = *offset;
+    state.tupleReady = true;
+
+    const auto objectRva = derived ? offsets.svc_rva : resolved.fallback_svc_rva;
+    const auto defaultAddress = object + *offset;
+    using ServiceTuple = std::array<std::uint32_t, serviceOne.size()>;
+    const auto readDefault = [&](ServiceTuple& tuple) {
+        state.tupleReady = ServiceObject(process, base, objectRva) == object &&
+            WritableAddress(process, defaultAddress, sizeof(tuple)) &&
+            ReadMemory(process, defaultAddress, tuple.data(), sizeof(tuple)) && IsStableServiceBoolean(tuple);
+        return state.tupleReady;
+    };
+    const auto syncDefault = [&] {
+        ServiceTuple tuple{};
+        if (!readDefault(tuple)) return ServiceResult::pending;
+        if (!std::ranges::equal(tuple, serviceZero) &&
+            !WriteMemory(process, defaultAddress, serviceZero.data(), sizeof(serviceZero)))
+            return ServiceResult::pending;
+        return ServiceResult::applied;
+    };
+
+    // Classic clients can have pointers in the extra Retail/Forever views.
+    if (!fullViews) return syncDefault();
+
+    const auto currentView = std::span(snapshot).subspan(0x10 / sizeof(std::uint32_t)).first<serviceOne.size()>();
+    if (!IsServiceBoolean(currentView) || !WritableAddress(process, object, sizeof(snapshot)))
+        return ServiceResult::pending;
 
     constexpr std::array<std::uint32_t, 4> slots{0x08, 0x50, 0x118, 0x160};
     std::array<char, slots.size()> slotValues{};
@@ -698,22 +762,8 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
         }
     }
 
-    auto value = [&](std::size_t off) { return std::span(snapshot).subspan(off / 4).first<serviceOne.size()>(); };
-    std::uint32_t discovered = 0;
-    for (std::uint32_t off = 0x98; off + sizeof(serviceOne) <= slots.back(); off += 4) {
-        if (!std::ranges::equal(value(off), serviceOne)) continue;
-        if (discovered) return ServiceResult::ambiguous;
-        discovered = off;
-    }
-    // The version-checked layout also identifies partially re-registered values.
-    const auto hinted = offsets.svc_value_off == slots[2] + sizeof(std::uintptr_t) &&
-        IsServiceBoolean(value(offsets.svc_value_off)) ? offsets.svc_value_off : 0u;
-    if (discovered && ((state.valueOffset && discovered != state.valueOffset) || (hinted && discovered != hinted)))
-        return ServiceResult::ambiguous;
-    if (!state.valueOffset) state.valueOffset = discovered ? discovered : hinted;
-    if (!state.valueOffset || !IsServiceBoolean(value(0x10)) || !IsServiceBoolean(value(state.valueOffset)) ||
-        !WritableAddress(process, object, sizeof(snapshot)))
-        return ServiceResult::pending;
+    ServiceTuple tuple{};
+    if (!readDefault(tuple)) return ServiceResult::pending;
 
     constexpr char zeroLiteral[] = "0";
     if (onePointer && state.zeroString) {
@@ -755,11 +805,10 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
     }
     if (allocation && published) state.allocatedString = true;
     if (!complete) return ServiceResult::pending;
-    for (auto off : {0x10u, state.valueOffset})
-        if (!std::ranges::equal(value(off), serviceZero) &&
-            !WriteMemory(process, object + off, serviceZero.data(), sizeof(serviceZero)))
-            return ServiceResult::pending;
-    return ServiceResult::applied;
+    if (!std::ranges::equal(currentView, serviceZero) &&
+        !WriteMemory(process, object + 0x10, serviceZero.data(), sizeof(serviceZero)))
+        return ServiceResult::pending;
+    return syncDefault();
 }
 
 static const wchar_t* ScanErrorText(ScanError error) {
@@ -875,21 +924,23 @@ static bool PatchUncensor(const PinJob& job) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     std::atomic_bool ambiguousService{false};
     bool serviceSynchronized = false;
+    const bool fullViews = kind == CK_RETAIL || kind == CK_FOREVER;
     std::jthread service;
     auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         ServiceState state;
         bool firstCheck = true;
         while (!stop.stop_requested() && g_thrRunning && GetTickCount64() < end) {
-            const auto result = NormalizeService(writer.get(), base, *scanned, state);
+            const auto result = NormalizeService(writer.get(), base, *scanned, fullViews, state);
             const auto checkedAt = AgeMs(created);
             if (result == ServiceResult::ambiguous) ambiguousService = true;
             if (firstCheck) {
                 firstCheck = false;
                 if (!ambiguousService) SetImageReady(pid, created, true);
-                PinLog("pin pid=%lu sig=0x%lX default=0x%lX service=0x%lX scan_age_ms=%llu first_write_ms=%llu initial=%u",
+                PinLog("pin pid=%lu sig=0x%lX default=0x%lX service=0x%lX scan_age_ms=%llu first_write_ms=%llu initial=%u svcptr=0x%llX name=%d tuple=%d",
                        pid, static_cast<unsigned long>(offsets.sig_rva), static_cast<unsigned long>(offsets.uncensor_rva),
-                       static_cast<unsigned long>(offsets.svc_rva), elapsed, firstWrite, static_cast<unsigned>(current));
+                       static_cast<unsigned long>(offsets.svc_rva), elapsed, firstWrite, static_cast<unsigned>(current),
+                       static_cast<unsigned long long>(state.candidate), state.object != 0, state.tupleReady);
                 if (offsets.region_rva) {
                     DWORD region{};
                     if (ReadMemory(reader.get(), base + offsets.region_rva, &region, sizeof(region)))
@@ -900,15 +951,19 @@ static bool PatchUncensor(const PinJob& job) {
             if (result == ServiceResult::applied && !serviceSynchronized) {
                 serviceSynchronized = true;
                 AntiSetKind(kind, 1);
-                PinLog("service synchronized pid=%lu age_ms=%llu zero=%s", pid, checkedAt,
-                       !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared");
+                PinLog("service synchronized pid=%lu age_ms=%llu zero=%s voff=0x%lX", pid, checkedAt,
+                       !fullViews ? "default-only" :
+                       !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared",
+                       static_cast<unsigned long>(state.valueOffset));
                 LogMsg(L"pid %lu: 反和谐服务对象已同步", pid);
             }
             if (WaitForSingleObject(writer.get(), 10) != WAIT_TIMEOUT) return;
         }
         if (!serviceSynchronized && !stop.stop_requested() && g_thrRunning) {
             AntiSetKind(kind, 4);
-            PinLog("service not synchronized pid=%lu age_ms=%llu", pid, AgeMs(created));
+            PinLog("service not synchronized pid=%lu age_ms=%llu svcptr=0x%llX name=%d tuple=%d",
+                   pid, AgeMs(created), static_cast<unsigned long long>(state.candidate),
+                   state.object != 0, state.tupleReady);
             LogMsg(L"pid %lu: 窗口内未能同步反和谐服务对象", pid);
         }
     };
@@ -2088,6 +2143,7 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    PinLog("session start pid=%lu", GetCurrentProcessId());
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {

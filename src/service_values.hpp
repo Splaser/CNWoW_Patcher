@@ -8,11 +8,41 @@
 
 inline constexpr std::array<std::uint32_t, 3> serviceOne{0x3f800000, 1, 1};
 inline constexpr std::array<std::uint32_t, 3> serviceZero{};
+inline constexpr std::uint32_t serviceValueBegin = 0x98;
+inline constexpr std::uint32_t serviceValueEnd = 0x160 - sizeof(serviceOne);
 
 inline bool IsServiceBoolean(std::span<const std::uint32_t, 3> values) {
     for (std::size_t i = 0; i < values.size(); ++i)
         if (values[i] != serviceZero[i] && values[i] != serviceOne[i]) return false;
     return true;
+}
+
+inline bool IsStableServiceBoolean(std::span<const std::uint32_t, 3> values) {
+    return std::ranges::equal(values, serviceOne) || std::ranges::equal(values, serviceZero);
+}
+
+enum class ServiceValueError { not_ready, ambiguous };
+
+inline std::expected<std::uint32_t, ServiceValueError> FindServiceValueOffset(
+    std::span<const std::uint32_t> object, std::uint32_t knownOffset) {
+    const auto contains = [&](std::uint32_t offset) {
+        return offset >= serviceValueBegin && offset <= serviceValueEnd &&
+               offset % sizeof(std::uint32_t) == 0 && offset + sizeof(serviceOne) <= object.size_bytes();
+    };
+    const auto value = [&](std::uint32_t offset) {
+        return object.subspan(offset / sizeof(std::uint32_t)).first<serviceOne.size()>();
+    };
+    if (knownOffset && (!contains(knownOffset) || !IsStableServiceBoolean(value(knownOffset))))
+        return std::unexpected(ServiceValueError::not_ready);
+
+    auto match = knownOffset;
+    for (auto offset = serviceValueBegin; contains(offset); offset += sizeof(std::uint32_t)) {
+        if (!std::ranges::equal(value(offset), serviceOne)) continue;
+        if (match && match != offset) return std::unexpected(ServiceValueError::ambiguous);
+        match = offset;
+    }
+    if (!match) return std::unexpected(ServiceValueError::not_ready);
+    return match;
 }
 
 enum class ServiceLiteralError { no_match, ambiguous };

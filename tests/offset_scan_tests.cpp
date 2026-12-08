@@ -1,5 +1,6 @@
 #include "auto_exit.hpp"
 #include "offset_scan.hpp"
+#include "pin_log.hpp"
 #include "service_values.hpp"
 
 #include <windows.h>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -251,6 +253,39 @@ void TestServiceValues() {
     const std::array<std::uint32_t, 3> invalid{serviceOne[0], 0, 2};
     Check(IsServiceBoolean(mixed), "rejected a partially updated service boolean");
     Check(!IsServiceBoolean(invalid), "accepted an unrelated service field");
+    Check(!IsStableServiceBoolean(mixed), "accepted a partially initialized default tuple");
+
+    std::array<std::uint32_t, 0x168 / 4> object{};
+    constexpr std::uint32_t offset = 0x120;
+    const auto at = object.begin() + offset / 4;
+    Check(FindServiceValueOffset(object, offset) == offset, "rejected a validated zero default");
+    Check(FindServiceValueOffset(object, 0) == std::unexpected(ServiceValueError::not_ready),
+          "selected an unverified zero field");
+    std::ranges::copy(mixed, at);
+    Check(FindServiceValueOffset(object, offset) == std::unexpected(ServiceValueError::not_ready),
+          "accepted a mixed default at the configured offset");
+    std::ranges::copy(serviceOne, at);
+    Check(FindServiceValueOffset(object, 0) == offset, "failed to discover a unique initialized default");
+    std::ranges::copy(serviceOne, object.begin() + 0x140 / 4);
+    Check(FindServiceValueOffset(object, offset) == std::unexpected(ServiceValueError::ambiguous),
+          "accepted two competing default tuples");
+    std::ranges::copy(invalid, at);
+    Check(FindServiceValueOffset(object, offset) == std::unexpected(ServiceValueError::not_ready),
+          "retargeted a hinted field that still looked like a pointer");
+}
+
+void TestPinLogRetention() {
+    std::string log = "prior diagnostics\r\n";
+    std::size_t expected = 0;
+    for (unsigned session = 1; session <= 23; ++session) {
+        if (session == 5) expected = log.size();
+        log += "15:28:10.012 session start pid=" + std::to_string(session) + "\r\n";
+        log += "15:28:10.013 sample diagnostic\r\n";
+    }
+    Check(PinLogKeepOffset(log, false) == expected, "did not keep the newest 19 previous sessions");
+    Check(PinLogKeepOffset("partial\n15:28:10.012 session start pid=1\n", true) == 8,
+          "kept an incomplete line at the byte cap");
+    Check(PinLogKeepOffset("partial", true) == 7, "retained a truncated line without a newline");
 }
 
 void TestAutoExit() {
@@ -274,5 +309,6 @@ int main() {
     TestChainedRegionComparison();
     TestRewrittenMappedHeaders();
     TestServiceValues();
+    TestPinLogRetention();
     TestAutoExit();
 }
