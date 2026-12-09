@@ -25,10 +25,12 @@
 #pragma comment(lib, "comctl32.lib")
 #endif
 #include "auto_exit.hpp"
+#include "locale_layout.hpp"
 #include "offset_scan.hpp"
 #include "pin_log.hpp"
 #include "service_values.hpp"
 #include "win_resources.hpp"
+#include "wtf_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,7 +54,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.24.1"
+#define APP_VER  L"v1.26.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -69,6 +71,7 @@
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
+#define WM_SHOW_EXISTING (WM_APP + 4)
 
 static HWND g_hwnd;
 static std::atomic<HWND> g_hwndLog{};
@@ -78,15 +81,6 @@ static GdiObject<HFONT> g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static GdiObject<HBRUSH> g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
 static std::atomic<BOOL> g_gameRunning{FALSE};
-static std::atomic<BOOL> g_retailRunning{FALSE};
-static std::atomic<BOOL> g_retailAny{FALSE};   // 有正式服进程（不管 textLocale）
-static std::atomic<BOOL> g_otherClient{FALSE}; // 有经典系客户端在运行（是否已适配看 g_otherReady）
-static std::atomic<BOOL> g_otherReady{FALSE};  // 运行中的经典系安装目录已识别
-static std::atomic<int> g_otherKind{0};        // g_otherReady 对应的 ClientKind
-static std::atomic<BOOL> g_localeDone{FALSE};  // 正式服载入界面的运行时表已修正
-static std::atomic_bool g_localeAmbiguous{false};
-static std::atomic<BOOL> g_localeExpired{FALSE}; // 已过处理窗口仍未见到运行时表
-static std::atomic<int> g_lastValue{11};
 static COLORREF g_hintColor = COL_ORANGE;
 static std::atomic<BOOL> g_logOpen{FALSE};
 static std::mutex g_logCS;
@@ -136,27 +130,10 @@ static int TargetForProcess(ULONGLONG startTime) {
     return TargetForMode();
 }
 
-// 12.1.7 Locale common_data signatures.
-static const unsigned char RAW_CDE[24] = {
-    0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
-    0x10,0,0,0, 0x01,0,0,0
-};
-static const unsigned char PAIR_65[8] = { 0x06,0,0,0, 0x05,0,0,0 };
-static const unsigned char PAIR_84[8] = { 0x08,0,0,0, 0x04,0,0,0 };
-static const unsigned char SENTINEL[4] = { 0xFE,0xFF,0xFF,0xFF };
-
-static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned char *needle, SIZE_T nlen) {
-    if (nlen == 0 || haylen < nlen) return 0;
-    for (SIZE_T i = 0; i + nlen <= haylen; i++) {
-        if (memcmp(hay + i, needle, nlen) == 0) return 1;
-    }
-    return 0;
-}
-
 #define MAX_PROC 16
 // 进程启动 10 秒后停止补丁读写，只保留新进程监视。
 #define PATCH_ACTIVE_MS 10000
-enum class LocaleResult { pending, no_match, ambiguous, unreadable, write_error, applied, stopped };
+enum class LocaleResult { pending, no_match, ambiguous, unreadable, write_error, readback_unreadable, readback_mismatch, applied, stopped };
 struct LocaleTarget {
     DWORD pid;
     ULONGLONG startTime;
@@ -169,13 +146,26 @@ struct LocaleTarget {
 };
 static LocaleTarget g_targets[MAX_PROC];
 static int g_targetCount = 0;
-static struct {
+typedef enum { CK_RETAIL, CK_FOREVER, CK_CLASSIC_ERA, CK_ANNIVERSARY, CK_CLASSIC_TITAN, CK_CLASSIC, CK_NONE } ClientKind;
+
+enum class AntiState { non_cn, unsupported, expired, checked };
+enum class Readback { unreadable, mismatch, verified };
+struct UncensorReport {
+    AntiState state{AntiState::unsupported};
+    Readback defaultValue{Readback::unreadable};
+    Readback cvar{Readback::unreadable};
+};
+
+struct PinRecord {
     DWORD pid;
     ULONGLONG start;
-    bool imageReady;
-    bool running;
-    bool applied;
-} g_pinPids[MAX_PROC];
+    bool imageReady{};
+    bool running{true};
+    bool applied{};
+    ClientKind kind{CK_NONE};
+    UncensorReport report;
+};
+static PinRecord g_pinPids[MAX_PROC];
 static int g_pinN = 0;
 
 static wchar_t g_keyBuf[16];
@@ -239,12 +229,6 @@ static BOOL IsBnetName(const wchar_t *n) {
 
 // 客户端类型：按安装目录名区分。经典系（经典旧世/周年服/时光服/怀旧服）
 // 的进程是 WowClassic.exe，正式服与无限服是 Wow.exe。
-typedef enum { CK_RETAIL, CK_FOREVER, CK_CLASSIC_ERA, CK_ANNIVERSARY, CK_CLASSIC_TITAN, CK_CLASSIC, CK_NONE } ClientKind;
-// 反和谐状态（按客户端类型）：0=处理中 1=已生效 3=非国服 4=验证失败 5=窗口已过 6=等待服务对象
-static std::atomic<LONG> g_kindAnti[8];
-static void AntiSetKind(ClientKind k, LONG st) { if ((int)k >= 0 && (int)k < 8) g_kindAnti[k] = st; }
-// 大小写不敏感的子串查找：安装目录可能是 _Retail_、_Classic_Era_ 等
-// 大小写变体（Windows 路径本身不区分大小写），不能按原样 wcsstr。
 static BOOL ContainsNoCase(const wchar_t *hay, const wchar_t *needle) {
     size_t n = wcslen(needle);
     if (!n) return TRUE;
@@ -582,6 +566,8 @@ static void LoadOffsets(void) {
 
 // 从客户端自己的 WTF/Config.wtf 里读指定 SET 项的值；找到返回 TRUE
 static BOOL ReadWtfValue(const wchar_t *exePath, const char *key, wchar_t *out, int cap) {
+    if (cap <= 0) return FALSE;
+    *out = 0;
     constexpr wchar_t suffix[] = L"\\WTF\\Config.wtf";
     const auto* slash = wcsrchr(exePath, L'\\');
     if (!slash) return FALSE;
@@ -592,23 +578,16 @@ static BOOL ReadWtfValue(const wchar_t *exePath, const char *key, wchar_t *out, 
     wcscpy(path + length, suffix);
     const File file(_wfopen(path, L"rb"));
     if (!file) return FALSE;
-    const auto keyLength = strlen(key);
-    char line[1024]{};
-    while (fgets(line, sizeof(line), file.get())) {
-        const auto* begin = line + strspn(line, " \t");
-        if (_strnicmp(begin, key, keyLength) || (begin[keyLength] != ' ' && begin[keyLength] != '\t')) continue;
-        begin += keyLength;
-        begin += strspn(begin, " \t");
-        if (*begin++ != '"') continue;
-        const auto* end = strchr(begin, '"');
-        if (!end || end - begin >= cap) continue;
-        *std::copy(begin, end, out) = 0;
-        return TRUE;
-    }
-    return FALSE;
+    std::array<char, 65536> config;
+    const auto size = fread(config.data(), 1, config.size(), file.get());
+    if (ferror(file.get()) || (size == config.size() && fgetc(file.get()) != EOF)) return FALSE;
+    const auto value = FindWtfValue(std::string_view(config.data(), size), key);
+    if (!value || value->size() >= static_cast<std::size_t>(cap)) return FALSE;
+    *std::ranges::transform(*value, out, [](unsigned char ch) { return static_cast<wchar_t>(ch); }).out = 0;
+    return TRUE;
 }
 static BOOL ReadWtfPortal(const wchar_t *exePath, wchar_t *out, int cap) {
-    return ReadWtfValue(exePath, "SET portal", out, cap);
+    return ReadWtfValue(exePath, "portal", out, cap);
 }
 
 static constexpr DWORD readAccess = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE;
@@ -657,15 +636,55 @@ static bool WritableAddress(HANDLE process, std::uintptr_t address, std::size_t 
            size <= page.RegionSize && address - reinterpret_cast<std::uintptr_t>(page.BaseAddress) <= page.RegionSize - size;
 }
 
+static bool UserPointer(std::uintptr_t address) {
+    return address >= 0x10000 && address < 0x0001000000000000ULL && address % alignof(std::uintptr_t) == 0;
+}
+
+static std::size_t ReadObjectPrefix(HANDLE process, std::uintptr_t object, void* buffer, std::size_t length) {
+    if (ReadMemory(process, object, buffer, length)) return length;
+    MEMORY_BASIC_INFORMATION page{};
+    if (VirtualQueryEx(process, reinterpret_cast<const void*>(object), &page, sizeof(page)) != sizeof(page) ||
+        page.State != MEM_COMMIT)
+        return 0;
+    const auto end = reinterpret_cast<std::uintptr_t>(page.BaseAddress) + page.RegionSize;
+    if (end <= object || end - object >= length) return 0;
+    length = end - object;
+    return ReadMemory(process, object, buffer, length) ? length : 0;
+}
+
+static bool ServiceHasName(HANDLE process, std::uintptr_t object) {
+    constexpr char name[] = "overrideArchive";
+    std::array<char, sizeof(name)> actual{};
+    const auto matches = [&](std::uintptr_t address) {
+        return ReadMemory(process, address, actual.data(), actual.size()) &&
+               std::memcmp(actual.data(), name, sizeof(name)) == 0;
+    };
+    if (matches(object + 0x88)) return true;
+
+    std::array<char, 0x400> prefix;
+    auto length = ReadObjectPrefix(process, object, prefix.data(), prefix.size());
+    const auto identifier = [](unsigned char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+    };
+    for (std::size_t i = 0; i + sizeof(name) <= length; ++i)
+        if (prefix[i] == name[0] && (!i || !identifier(prefix[i - 1])) &&
+            std::memcmp(prefix.data() + i, name, sizeof(name)) == 0)
+            return true;
+    length = std::min<std::size_t>(length, 0x200);
+    for (std::size_t i = 0; i + sizeof(std::uintptr_t) <= length; i += sizeof(std::uintptr_t)) {
+        std::uintptr_t pointer{};
+        std::memcpy(&pointer, prefix.data() + i, sizeof(pointer));
+        if (UserPointer(pointer) && matches(pointer)) return true;
+    }
+    return false;
+}
+
 static std::uintptr_t ServiceObject(HANDLE process, std::uintptr_t base, std::uint32_t rva,
                                     std::uintptr_t* candidate = nullptr) {
     std::uintptr_t object{};
-    constexpr char name[] = "overrideArchive";
-    char actual[sizeof(name)]{};
     if (!rva || !ReadMemory(process, base + rva, &object, sizeof(object))) return 0;
     if (candidate) *candidate = object;
-    return object && ReadMemory(process, object + 0x88, actual, sizeof(actual)) &&
-           std::memcmp(actual, name, sizeof(name)) == 0 ? object : 0;
+    return UserPointer(object) && ServiceHasName(process, object) ? object : 0;
 }
 
 struct ServiceState {
@@ -712,9 +731,12 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
         state.valueOffset = 0;
     }
     std::array<std::uint32_t, 0x168 / sizeof(std::uint32_t)> snapshot{};
-    if (!object || !ReadMemory(process, object, snapshot.data(), sizeof(snapshot)))
-        return ServiceResult::pending;
-    const auto offset = FindServiceValueOffset(snapshot, state.valueOffset ? state.valueOffset : offsets.svc_value_off);
+    if (!object) return ServiceResult::pending;
+    const auto available = ReadObjectPrefix(process, object, snapshot.data(),
+        fullViews ? sizeof(snapshot) : serviceValueEnd + sizeof(serviceOne));
+    if (!available || (fullViews && available != sizeof(snapshot))) return ServiceResult::pending;
+    const auto fields = std::span(snapshot).first(available / sizeof(snapshot[0]));
+    const auto offset = FindServiceValueOffset(fields, state.valueOffset ? state.valueOffset : offsets.svc_value_off);
     if (!offset)
         return offset.error() == ServiceValueError::ambiguous ? ServiceResult::ambiguous : ServiceResult::pending;
     state.valueOffset = *offset;
@@ -823,7 +845,7 @@ static const wchar_t* ScanErrorText(ScanError error) {
 
 struct PinJob { DWORD pid; ULONGLONG start; };
 
-static bool PatchUncensor(const PinJob& job) {
+static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     const auto pid = job.pid;
     const WinHandle reader(OpenProcess(readAccess, FALSE, pid));
     if (!reader) return false;
@@ -834,11 +856,16 @@ static bool PatchUncensor(const PinJob& job) {
     DWORD pathSize = std::size(path);
     if (!QueryFullProcessImageNameW(reader.get(), 0, path, &pathSize)) return false;
     const auto kind = KindFromPath(path);
+    {
+        const std::lock_guard lock(g_pinCS);
+        for (auto& pin : std::span(g_pinPids).first(g_pinN))
+            if (pin.pid == pid && pin.start == created) pin.kind = kind;
+    }
     const auto* fallback = OffForKind(kind);
     if (!fallback) return false;
     const auto initialAge = AgeMs(created);
     if (initialAge >= PATCH_ACTIVE_MS) {
-        AntiSetKind(kind, 5);
+        report.state = AntiState::expired;
         return false;
     }
     const auto end = GetTickCount64() + (PATCH_ACTIVE_MS - initialAge);
@@ -848,13 +875,11 @@ static bool PatchUncensor(const PinJob& job) {
     const bool cn = knownPortal && _wcsicmp(portal, L"CN") == 0;
     wchar_t locale[32]{};
     const bool needsLocale = kind == CK_RETAIL &&
-        ReadWtfValue(path, "SET textLocale", locale, std::size(locale)) && !_wcsicmp(locale, L"zhCN");
+        ReadWtfValue(path, "textLocale", locale, std::size(locale)) && !_wcsicmp(locale, L"zhCN");
     if (!cn) {
-        AntiSetKind(kind, knownPortal ? 3 : 4);
+        if (knownPortal) report.state = AntiState::non_cn;
         if (!knownPortal) LogMsg(L"pid %lu: 无法确认国服 portal，跳过反和谐", pid);
         if (!needsLocale) return false;
-    } else {
-        AntiSetKind(kind, 0);
     }
 
     std::array<std::uint8_t, 0x12000> fileHeaders;
@@ -862,7 +887,6 @@ static bool PatchUncensor(const PinJob& job) {
     if (const File exe(_wfopen(path, L"rb")); exe)
         headerSize = fread(fileHeaders.data(), 1, fileHeaders.size(), exe.get());
     if (!headerSize) {
-        if (cn) AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: 无法读取客户端文件的 PE 头", pid);
         PinLog("PE headers unavailable pid=%lu", pid);
         return false;
@@ -894,7 +918,6 @@ static bool PatchUncensor(const PinJob& job) {
         scanned = std::unexpected(ScanError::unreadable);
     }
     if (!scanned) {
-        if (cn) AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: %ls", pid, ScanErrorText(scanned.error()));
         PinLog("PE scan pid=%lu failed status=%d", pid, static_cast<int>(scanned.error()));
         return false;
@@ -906,7 +929,7 @@ static bool PatchUncensor(const PinJob& job) {
     }
     const auto elapsed = AgeMs(created);
     if (GetTickCount64() >= end) {
-        AntiSetKind(kind, 5);
+        report.state = AntiState::expired;
         return false;
     }
 
@@ -915,7 +938,6 @@ static bool PatchUncensor(const PinJob& job) {
     BYTE current = 0;
     if (!writer || StartTime(writer.get()) != created || !WritableAddress(writer.get(), address, 1) ||
         !ReadMemory(reader.get(), address, &current, sizeof(current)) || current > 1) {
-        AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: 默认值地址无法安全写入", pid);
         return false;
     }
@@ -925,10 +947,10 @@ static bool PatchUncensor(const PinJob& job) {
     std::atomic_bool ambiguousService{false};
     bool serviceSynchronized = false;
     const bool fullViews = kind == CK_RETAIL || kind == CK_FOREVER;
+    ServiceState state;
     std::jthread service;
     auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-        ServiceState state;
         bool firstCheck = true;
         while (!stop.stop_requested() && g_thrRunning && GetTickCount64() < end) {
             const auto result = NormalizeService(writer.get(), base, *scanned, fullViews, state);
@@ -950,7 +972,6 @@ static bool PatchUncensor(const PinJob& job) {
             if (ambiguousService) return;
             if (result == ServiceResult::applied && !serviceSynchronized) {
                 serviceSynchronized = true;
-                AntiSetKind(kind, 1);
                 PinLog("service synchronized pid=%lu age_ms=%llu zero=%s voff=0x%lX", pid, checkedAt,
                        !fullViews ? "default-only" :
                        !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared",
@@ -960,8 +981,7 @@ static bool PatchUncensor(const PinJob& job) {
             if (WaitForSingleObject(writer.get(), 10) != WAIT_TIMEOUT) return;
         }
         if (!serviceSynchronized && !stop.stop_requested() && g_thrRunning) {
-            AntiSetKind(kind, 4);
-            PinLog("service not synchronized pid=%lu age_ms=%llu svcptr=0x%llX name=%d tuple=%d",
+                PinLog("service not synchronized pid=%lu age_ms=%llu svcptr=0x%llX name=%d tuple=%d",
                    pid, AgeMs(created), static_cast<unsigned long long>(state.candidate),
                    state.object != 0, state.tupleReady);
             LogMsg(L"pid %lu: 窗口内未能同步反和谐服务对象", pid);
@@ -982,13 +1002,11 @@ static bool PatchUncensor(const PinJob& job) {
         failures = 0;
         if (++writes == 1) {
             const auto firstWrite = AgeMs(created);
-            AntiSetKind(kind, 6);
             try {
                 service = std::jthread(normalize, firstWrite);
             } catch (const std::exception&) {
                 SetImageReady(pid, created, true);
-                AntiSetKind(kind, 4);
-                LogMsg(L"pid %lu: 无法启动服务对象线程", pid);
+                        LogMsg(L"pid %lu: 无法启动服务对象线程", pid);
             }
         }
         if ((writes & 0xFFF) == 0 && WaitForSingleObject(writer.get(), 0) == WAIT_OBJECT_0) break;
@@ -1000,25 +1018,40 @@ static bool PatchUncensor(const PinJob& job) {
     }
     if (ambiguousService) {
         SetImageReady(pid, created, false);
-        AntiSetKind(kind, 4);
         PinLog("service ambiguous pid=%lu", pid);
         LogMsg(L"pid %lu: 服务对象、字段或字符串有歧义，已停止反和谐", pid);
     } else if (!writes) {
-        AntiSetKind(kind, 4);
         LogMsg(L"pid %lu: 写入 overrideArchive 默认值失败", pid);
     }
-    return g_thrRunning && finishedWindow && !writerFailed && !ambiguousService && serviceSynchronized;
+    if (!g_thrRunning) return false;
+
+    BYTE defaultValue{};
+    if (ReadMemory(reader.get(), address, &defaultValue, sizeof(defaultValue)))
+        report.defaultValue = defaultValue == 0 ? Readback::verified : Readback::mismatch;
+    std::array<std::uint32_t, serviceZero.size()> cvar{};
+    if (!ambiguousService && state.object && state.valueOffset &&
+        (ServiceObject(reader.get(), base, offsets.svc_rva) == state.object ||
+         ServiceObject(reader.get(), base, scanned->fallback_svc_rva) == state.object) &&
+        ReadMemory(reader.get(), state.object + state.valueOffset, cvar.data(), sizeof(cvar)))
+        report.cvar = cvar == serviceZero ? Readback::verified : Readback::mismatch;
+    report.state = AntiState::checked;
+    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u", pid,
+           static_cast<int>(report.defaultValue), static_cast<int>(report.cvar), cvar[0], cvar[1], cvar[2]);
+    return finishedWindow && writes && !writerFailed && !ambiguousService &&
+           report.defaultValue == Readback::verified && report.cvar == Readback::verified;
 }
 
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
     const std::unique_ptr<PinJob> job(static_cast<PinJob*>(param));
-    const bool applied = PatchUncensor(*job);
+    UncensorReport report;
+    const bool applied = PatchUncensor(*job, report);
     const std::lock_guard lock(g_pinCS);
     for (int i = 0; i < g_pinN; ++i) {
         auto& pin = g_pinPids[i];
         if (pin.pid == job->pid && pin.start == job->start) {
             pin.running = false;
             pin.applied = applied;
+            pin.report = report;
             break;
         }
     }
@@ -1034,22 +1067,23 @@ static void PrunePinPids(void) {
     int w = 0;
     for (int i = 0; i < g_pinN; i++) {
         BOOL keep = TRUE;
-        const WinHandle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_pinPids[i].pid));
+        const WinHandle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, g_pinPids[i].pid));
         if (!h) {
             // ERROR_INVALID_PARAMETER = pid 已不存在；其他失败（权限/瞬态）保守保留
             if (GetLastError() == ERROR_INVALID_PARAMETER) keep = FALSE;
         } else {
             const auto start = StartTime(h.get());
-            if (start && start != g_pinPids[i].start) keep = FALSE;
+            if ((start && start != g_pinPids[i].start) || WaitForSingleObject(h.get(), 0) == WAIT_OBJECT_0)
+                keep = FALSE;
         }
         if (keep) g_pinPids[w++] = g_pinPids[i];
     }
     g_pinN = w;
 }
 
-static BOOL PinOnce(DWORD pid) {
+static BOOL PinOnce(DWORD pid, ULONGLONG st = 0) {
     // 按 pid + 进程启动时间去重：pid 复用时新进程仍会被重新锁定
-    ULONGLONG st = GetProcStartTime(pid);
+    if (!st) st = GetProcStartTime(pid);
     if (!st) return FALSE;  // 拿不到启动时间（刚退出/权限不足）：下一轮再看，避免 0 与有效值不匹配导致重复 pin
     const std::lock_guard lock(g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
@@ -1059,7 +1093,7 @@ static BOOL PinOnce(DWORD pid) {
     auto job = std::unique_ptr<PinJob>(new (std::nothrow) PinJob{pid, st});
     if (!job || !StartWorker(UncensorPinThread, job.get())) return FALSE;
     job.release();
-    g_pinPids[g_pinN++] = {pid, st, false, true, false};
+    g_pinPids[g_pinN++] = {pid, st};
     return TRUE;
 }
 
@@ -1081,246 +1115,305 @@ static DWORD WINAPI UncensorWatchThread(LPVOID) {
 }
 
 struct LocaleCandidate {
-    std::uintptr_t address{};
-    std::uintptr_t region{};
-    std::size_t regionSize{};
+    std::uintptr_t entry;
+    std::uintptr_t evidence;
+    std::uintptr_t region;
+    std::size_t regionSize;
+    LocaleLayout layout;
 };
 
 struct LocalePlan {
-    LocaleCandidate raw;
-    LocaleCandidate parsed;
+    std::vector<LocaleCandidate> raw;
+    std::vector<LocaleCandidate> parsed;
 };
 
-static bool MatchLocale(std::span<const BYTE> bytes, std::size_t at, bool parsed, DWORD& value) {
-    const auto entry = bytes.subspan(at);
-    if (entry.size() < (parsed ? 12u : sizeof(RAW_CDE)) || memcmp(entry.data(), RAW_CDE, 4))
-        return false;
-    memcpy(&value, entry.data() + 4, sizeof(value));
-    if (value > 11) return false;
-    if (!parsed) return memcmp(entry.data() + 8, RAW_CDE + 8, sizeof(RAW_CDE) - 8) == 0;
-    if (memcmp(entry.data() + 8, SENTINEL, sizeof(SENTINEL))) return false;
-    const auto lo = at > 0x100 ? at - 0x100 : 0;
-    const auto hi = std::min(at + 0x100, bytes.size());
-    const auto context = bytes.subspan(lo, hi - lo);
-    return ContainsBytes(context.data(), context.size(), PAIR_65, sizeof(PAIR_65)) &&
-           ContainsBytes(context.data(), context.size(), PAIR_84, sizeof(PAIR_84));
-}
-
-static bool WritableRegion(const MEMORY_BASIC_INFORMATION& page) {
-    return page.State == MEM_COMMIT && PrivateWritablePage(page.Protect) &&
-           (page.Type == MEM_PRIVATE || (page.Type == MEM_MAPPED && (page.Protect & PAGE_WRITECOPY)));
-}
-
-struct LocaleRange {
-    std::uintptr_t address;
-    std::size_t size;
+struct LocaleChunk {
+    std::uintptr_t region;
+    std::size_t regionSize;
     std::size_t begin;
     std::size_t end;
 };
 
-static constexpr std::size_t localeChunkSize = 4 * 1024 * 1024;
-static constexpr std::size_t localeContextSize = 0x100;
-static constexpr std::size_t localeBufferSize = localeChunkSize + 2 * localeContextSize;
+static constexpr std::size_t localeChunkSize = 8 * 1024 * 1024;
+static constexpr std::size_t localeBufferSize = localeChunkSize + 2 * localeWideRadius;
+static constexpr std::uintptr_t localeFocusRadius = 0x1000000;
+
+static auto ReadLocaleDescriptor(HANDLE process, std::span<const BYTE> bytes) {
+    return MatchLocaleDescriptor(bytes, [&](auto ptr, auto map) {
+        return UserPointer(ptr) && ReadMemory(process, ptr, map.data(), map.size_bytes());
+    });
+}
 
 static std::expected<LocalePlan, LocaleResult> FindLocalePlan(
-    HANDLE process, ULONGLONG deadline, std::uintptr_t focusedAddress = 0, std::span<BYTE> focusBuffer = {}) {
-    std::vector<LocaleRange> ranges;
+    HANDLE process, ULONGLONG deadline, std::span<const std::uintptr_t> centers = {}, std::span<BYTE> focusBuffer = {}) {
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
-    const auto maxAddr = reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress);
-    constexpr std::uintptr_t focusRadius = 0x1000000;
-    const auto lo = focusedAddress > focusRadius ? focusedAddress - focusRadius : 0;
-    const auto hi = focusedAddress ? std::min(focusedAddress + focusRadius, maxAddr + 1) : maxAddr + 1;
-    for (auto addr = lo; addr < hi;) {
-        if (!g_thrRunning || GetTickCount64() >= deadline) return std::unexpected(LocaleResult::stopped);
-        MEMORY_BASIC_INFORMATION page{};
-        if (VirtualQueryEx(process, reinterpret_cast<const void*>(addr), &page, sizeof(page)) != sizeof(page))
-            return std::unexpected(LocaleResult::unreadable);
-        const auto start = reinterpret_cast<std::uintptr_t>(page.BaseAddress);
-        const auto end = start + page.RegionSize;
-        if (end <= addr) return std::unexpected(LocaleResult::unreadable);
-        if (WritableRegion(page)) ranges.push_back({start, page.RegionSize, addr - start, std::min(end, hi) - start});
-        addr = end;
+    const auto limit = reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress) + 1;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> windows;
+    if (centers.empty()) windows.emplace_back(0, limit);
+    for (const auto center : centers) {
+        const auto lo = center > localeFocusRadius ? center - localeFocusRadius : 0;
+        const auto hi = std::min(center + localeFocusRadius, limit);
+        windows.emplace_back(lo, hi);
+    }
+    std::ranges::sort(windows);
+
+    std::vector<LocaleChunk> privateChunks, mappedChunks;
+    std::uintptr_t cursor = 0;
+    for (const auto [lo, hi] : windows) {
+        for (auto addr = std::max(lo, cursor); addr < hi;) {
+            if (!g_thrRunning || GetTickCount64() >= deadline) return std::unexpected(LocaleResult::stopped);
+            MEMORY_BASIC_INFORMATION page{};
+            if (VirtualQueryEx(process, reinterpret_cast<const void*>(addr), &page, sizeof(page)) != sizeof(page))
+                return std::unexpected(LocaleResult::unreadable);
+            const auto start = reinterpret_cast<std::uintptr_t>(page.BaseAddress);
+            const auto end = start + page.RegionSize;
+            if (end <= addr) return std::unexpected(LocaleResult::unreadable);
+            if (page.State == MEM_COMMIT && PrivateWritablePage(page.Protect) &&
+                (page.Type == MEM_PRIVATE || (page.Type == MEM_MAPPED && (page.Protect & PAGE_WRITECOPY)))) {
+                auto& chunks = page.Type == MEM_PRIVATE ? privateChunks : mappedChunks;
+                const auto boundary = std::min(end, hi) - start;
+                for (auto offset = addr - start; offset < boundary; offset += localeChunkSize)
+                    chunks.push_back({start, page.RegionSize, offset, std::min(offset + localeChunkSize, boundary)});
+            }
+            addr = end;
+        }
+        cursor = std::max(cursor, hi);
     }
 
-    std::atomic_size_t next{};
-    std::atomic_bool ambiguous{false}, unreadable{false};
+    std::atomic_bool excessiveMatches{false}, readFailed{false}, allocationFailed{false};
     std::mutex matches;
     LocalePlan plan;
-    auto record = [&](LocaleCandidate& slot, LocaleCandidate candidate) {
+    const auto record = [&](std::vector<LocaleCandidate>& candidates, LocaleCandidate candidate) {
         const std::lock_guard lock(matches);
-        if (slot.address) ambiguous = true;
-        else slot = candidate;
-    };
-    auto scan = [&](std::span<BYTE> buffer) {
-        try {
-            std::vector<BYTE> storage;
-            if (buffer.empty()) {
-                storage.resize(localeBufferSize);
-                buffer = storage;
-            }
-            while (g_thrRunning && GetTickCount64() < deadline && !ambiguous && !unreadable) {
-                const auto i = next.fetch_add(1);
-                if (i >= ranges.size()) break;
-                const auto [address, length, begin, endOffset] = ranges[i];
-                for (auto off = begin; off < endOffset && GetTickCount64() < deadline &&
-                     g_thrRunning && !ambiguous && !unreadable; off += localeChunkSize) {
-                    const auto chunk = std::min(localeChunkSize, endOffset - off);
-                    const auto lo = off > localeContextSize ? off - localeContextSize : 0;
-                    const auto hi = off + chunk + std::min(localeContextSize, length - off - chunk);
-                    const auto bytes = buffer.first(hi - lo);
-                    if (!ReadMemory(process, address + lo, bytes.data(), bytes.size())) {
-                        unreadable = true;
-                        break;
-                    }
-                    const BYTE* cursor = bytes.data() + (off - lo);
-                    const BYTE* end = cursor + chunk;
-                    while (cursor < end && !ambiguous) {
-                        const auto* anchor = static_cast<const BYTE*>(memchr(cursor, 0x06, end - cursor));
-                        if (!anchor) break;
-                        cursor = anchor + 1;
-                        const auto at = static_cast<std::size_t>(anchor - bytes.data());
-                        const auto entry = address + lo + at;
-                        DWORD value{};
-                        if (!focusedAddress && MatchLocale(bytes, at, false, value))
-                            record(plan.raw, {entry, address, length});
-                        if (entry % alignof(DWORD) == 0 && MatchLocale(bytes, at, true, value))
-                            record(plan.parsed, {entry, address, length});
-                    }
-                }
-            }
-        } catch (const std::bad_alloc&) {
-            unreadable = true;
+        const auto existing = std::ranges::find(candidates, candidate.entry, &LocaleCandidate::entry);
+        if (existing != candidates.end()) {
+            if (candidate.layout == LocaleLayout::descriptor) *existing = candidate;
+        } else if (candidates.size() < 64) {
+            candidates.push_back(candidate);
+        } else {
+            excessiveMatches = true;
         }
     };
-    if (focusedAddress) {
-        scan(focusBuffer);
-    } else {
-        const auto count = std::min<std::size_t>(ranges.size(), 8);
-        std::vector<std::jthread> workers;
-        workers.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) workers.emplace_back(scan, std::span<BYTE>{});
-    }
-    if (ambiguous) return std::unexpected(LocaleResult::ambiguous);
+    const auto scanChunks = [&](const std::vector<LocaleChunk>& chunks) {
+        std::atomic_size_t next{};
+        const auto scan = [&](std::span<BYTE> buffer) {
+            try {
+                std::vector<BYTE> storage;
+                if (buffer.empty()) {
+                    storage.resize(localeBufferSize);
+                    buffer = storage;
+                }
+                while (g_thrRunning && GetTickCount64() < deadline && !excessiveMatches && !allocationFailed) {
+                    const auto i = next.fetch_add(1);
+                    if (i >= chunks.size()) break;
+                    const auto [region, length, begin, end] = chunks[i];
+                    const auto lo = begin > localeWideRadius ? begin - localeWideRadius : 0;
+                    const auto hi = end + std::min(localeWideRadius, length - end);
+                    const auto bytes = buffer.first(hi - lo);
+                    if (!ReadMemory(process, region + lo, bytes.data(), bytes.size())) {
+                        readFailed = true;
+                        continue;
+                    }
+                    VisitLocaleAnchors(bytes.subspan(begin - lo, end - begin), [&](std::size_t index) {
+                        if (excessiveMatches) return;
+                        const auto at = begin - lo + index;
+                        const auto address = region + lo + at;
+                        if (bytes[at] == 0x06) {
+                            if (MatchLocaleEntry(bytes, at, LocaleLayout::raw))
+                                record(plan.raw, {address, address, region, length, LocaleLayout::raw});
+                            if (address % alignof(DWORD) == 0 && MatchLocaleEntry(bytes, at, LocaleLayout::nearby))
+                                record(plan.parsed, {address, address, region, length, LocaleLayout::nearby});
+                        } else if (at >= 2 && (address - 2) % alignof(std::uintptr_t) == 0) {
+                            const auto match = ReadLocaleDescriptor(process, bytes.subspan(at - 2));
+                            if (match)
+                                record(plan.parsed, {match->first, address - 2, region, length, LocaleLayout::descriptor});
+                        }
+                    });
+                }
+            } catch (const std::bad_alloc&) {
+                allocationFailed = true;
+            }
+        };
+        if (!focusBuffer.empty()) {
+            scan(focusBuffer);
+        } else {
+            const auto count = std::min<std::size_t>(chunks.size(), 8);
+            std::vector<std::jthread> workers;
+            workers.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) workers.emplace_back(scan, std::span<BYTE>{});
+        }
+    };
+
+    scanChunks(privateChunks);
+    if (plan.parsed.empty() || plan.raw.empty()) scanChunks(mappedChunks);
+    if (excessiveMatches) return std::unexpected(LocaleResult::ambiguous);
     if (!g_thrRunning || GetTickCount64() >= deadline) return std::unexpected(LocaleResult::stopped);
-    if (unreadable) return std::unexpected(LocaleResult::unreadable);
+    if (allocationFailed || (readFailed && plan.parsed.empty() && plan.raw.empty()))
+        return std::unexpected(LocaleResult::unreadable);
     return plan;
 }
 
 struct FullScanJob { DWORD pid; ULONGLONG start; DWORD target; };
+struct FocusScanJob {
+    FullScanJob client;
+    std::array<std::uintptr_t, 4> centers;
+    std::size_t count;
+};
+
 static bool g_fullScanBusy = false;
 static int g_focusScans = 0;
 static int g_scanTurn = 0;
 
 static void ScheduleLocaleScan();
 
-struct FocusScanJob { DWORD pid; ULONGLONG start; std::uintptr_t address; };
+static std::optional<DWORD> ReadLocaleCandidate(HANDLE process, const LocaleCandidate& candidate) {
+    std::array<BYTE, 2 * localeWideRadius> buffer;
+    if (candidate.layout == LocaleLayout::descriptor) {
+        const auto bytes = std::span(buffer).first(localeDescriptorSize);
+        if (!ReadMemory(process, candidate.evidence, bytes.data(), bytes.size())) return std::nullopt;
+        const auto match = ReadLocaleDescriptor(process, bytes);
+        return match && match->first == candidate.entry ? std::optional<DWORD>(match->second) : std::nullopt;
+    }
+    const auto offset = candidate.evidence - candidate.region;
+    const auto radius = candidate.layout == LocaleLayout::raw ? 24 : localeWideRadius;
+    const auto lo = offset > radius ? offset - radius : 0;
+    const auto length = (offset - lo) + std::min(radius, candidate.regionSize - offset);
+    if (!ReadMemory(process, candidate.region + lo, buffer.data(), length)) return std::nullopt;
+    return MatchLocaleEntry(std::span(buffer).first(length), offset - lo, candidate.layout);
+}
+
+static LocaleResult ApplyLocalePlan(const FullScanJob& job, const LocalePlan& plan, ULONGLONG deadline) {
+    if (plan.raw.empty() && plan.parsed.empty()) return LocaleResult::no_match;
+    if (!g_thrRunning || !ImageReady(job.pid, job.start) || GetTickCount64() >= deadline) return LocaleResult::stopped;
+    const WinHandle writer(OpenProcess(writeAccess, FALSE, job.pid));
+    if (!writer || StartTime(writer.get()) != job.start) return LocaleResult::unreadable;
+
+    const auto apply = [&](const LocaleCandidate& candidate) {
+        const auto address = candidate.entry + sizeof(DWORD);
+        const auto current = ReadLocaleCandidate(writer.get(), candidate);
+        if (!current || !WritableAddress(writer.get(), address, sizeof(DWORD))) return LocaleResult::unreadable;
+        if (!g_thrRunning || GetTickCount64() >= deadline || !ImageReady(job.pid, job.start))
+            return LocaleResult::stopped;
+        if (*current == job.target) return LocaleResult::applied;
+        if (!WriteMemory(writer.get(), address, &job.target, sizeof(job.target))) return LocaleResult::write_error;
+        DWORD back{};
+        const auto read = ReadMemory(writer.get(), address, &back, sizeof(back));
+        PinLog("locale write pid=%lu address=0x%llX layout=%d old=%u target=%lu read=%d back=%lu",
+               job.pid, static_cast<unsigned long long>(address), static_cast<int>(candidate.layout),
+               *current, job.target, read, back);
+        if (!read) return LocaleResult::readback_unreadable;
+        return back == job.target ? LocaleResult::applied : LocaleResult::readback_mismatch;
+    };
+
+    for (const auto& candidate : plan.raw) apply(candidate);
+    auto result = LocaleResult::no_match;
+    for (const auto& candidate : plan.parsed) {
+        const auto current = apply(candidate);
+        if (current == LocaleResult::applied) result = current;
+        else if (result != LocaleResult::applied &&
+                 (current == LocaleResult::write_error || result == LocaleResult::no_match ||
+                  (result == LocaleResult::unreadable && current != LocaleResult::stopped)))
+            result = current;
+    }
+    return result;
+}
+
+static void RecordLocaleResult(LocaleTarget& target, LocaleResult result) {
+    if (result == target.lastResult || target.parsedDone) return;
+    switch (result) {
+    case LocaleResult::no_match: LogMsg(L"pid %lu: 尚未找到载入界面运行时表", target.pid); break;
+    case LocaleResult::ambiguous: LogMsg(L"pid %lu: 载入界面候选过多，已停止处理", target.pid); break;
+    case LocaleResult::unreadable: LogMsg(L"pid %lu: 无法读取或复核载入界面候选", target.pid); break;
+    case LocaleResult::write_error: LogMsg(L"pid %lu: 载入界面写入失败", target.pid); break;
+    case LocaleResult::readback_unreadable: LogMsg(L"pid %lu: 载入界面写入后未读回", target.pid); break;
+    case LocaleResult::readback_mismatch: LogMsg(L"pid %lu: 载入界面回读值不符", target.pid); break;
+    case LocaleResult::applied: LogMsg(L"pid %lu: 载入界面运行时表已验证", target.pid); break;
+    default: break;
+    }
+    if (result == LocaleResult::no_match || result == LocaleResult::stopped) {
+        if (target.lastResult != LocaleResult::pending) return;
+    }
+    target.lastResult = result;
+    target.parsedDone = result == LocaleResult::applied;
+}
 
 static DWORD WINAPI FocusScanThread(LPVOID parameter) {
     const std::unique_ptr<FocusScanJob> job(static_cast<FocusScanJob*>(parameter));
-    const WinHandle reader(OpenProcess(readAccess, FALSE, job->pid));
-    const auto age = AgeMs(job->start);
-    bool found = false;
-    if (reader && StartTime(reader.get()) == job->start && age < PATCH_ACTIVE_MS) {
-        const auto deadline = GetTickCount64() + std::min<ULONGLONG>(PATCH_ACTIVE_MS - age, 5000);
+    const auto pid = job->client.pid;
+    const auto start = job->client.start;
+    const WinHandle reader(OpenProcess(readAccess, FALSE, pid));
+    const auto age = AgeMs(start);
+    if (reader && StartTime(reader.get()) == start && age < PATCH_ACTIVE_MS) {
+        const auto windowEnd = GetTickCount64() + (PATCH_ACTIVE_MS - age);
+        auto deadline = std::min(windowEnd, GetTickCount64() + 5000);
+        bool verified = false;
         try {
             std::vector<BYTE> buffer(localeBufferSize);
-            while (g_thrRunning && GetTickCount64() < deadline && ImageReady(job->pid, job->start)) {
-                const auto plan = FindLocalePlan(reader.get(), deadline, job->address, buffer);
-                found = plan ? plan->parsed.address != 0 : plan.error() == LocaleResult::ambiguous;
-                if (found || WaitForSingleObject(reader.get(), 20) != WAIT_TIMEOUT) break;
+            const auto centers = std::span(job->centers).first(job->count);
+            while (g_thrRunning && GetTickCount64() < deadline && ImageReady(pid, start)) {
+                const auto plan = FindLocalePlan(reader.get(), deadline, centers, buffer);
+                const auto result = plan ? ApplyLocalePlan(job->client, *plan, deadline) : plan.error();
+                if (!verified && result == LocaleResult::applied) {
+                    verified = true;
+                    deadline = std::min(windowEnd, GetTickCount64() + 1500);
+                }
+                {
+                    const std::lock_guard lock(g_patchCS);
+                    for (auto& target : std::span(g_targets).first(g_targetCount))
+                        if (target.pid == pid && target.startTime == start) RecordLocaleResult(target, result);
+                }
+                if (result == LocaleResult::ambiguous || result == LocaleResult::stopped ||
+                    WaitForSingleObject(reader.get(), verified ? 50 : 20) != WAIT_TIMEOUT) break;
             }
-        } catch (const std::bad_alloc&) {
-            // The next full scan can retry if the process is still in its startup window.
+        } catch (const std::exception&) {
+            // The next full scan can retry while the startup window is open.
         }
     }
     const std::lock_guard lock(g_patchCS);
     --g_focusScans;
     for (auto& target : std::span(g_targets).first(g_targetCount)) {
-        if (target.pid != job->pid || target.startTime != job->start) continue;
+        if (target.pid != pid || target.startTime != start) continue;
         target.focusActive = false;
-        if (found) target.lastScan = 0;
+        target.lastScan = 0;
         break;
     }
-    if (found) ScheduleLocaleScan();
+    ScheduleLocaleScan();
     return 0;
-}
-
-static std::optional<DWORD> ReadLocaleCandidate(HANDLE process, const LocaleCandidate& candidate, bool parsed) {
-    const auto offset = candidate.address - candidate.region;
-    const auto lo = offset > 0x100 ? offset - 0x100 : 0;
-    const auto length = (offset - lo) + std::min<std::size_t>(0x100, candidate.regionSize - offset);
-    std::array<BYTE, 0x200> buffer{};
-    DWORD value{};
-    if (!ReadMemory(process, candidate.region + lo, buffer.data(), length) ||
-        !MatchLocale(std::span(buffer).first(length), offset - lo, parsed, value) ||
-        !WritableAddress(process, candidate.address + sizeof(DWORD), sizeof(DWORD)))
-        return std::nullopt;
-    return value;
-}
-
-static LocaleResult ApplyLocale(const FullScanJob& job, std::uintptr_t& rawAddress) {
-    const WinHandle reader(OpenProcess(readAccess, FALSE, job.pid));
-    if (!reader || StartTime(reader.get()) != job.start) return LocaleResult::stopped;
-    const auto age = AgeMs(job.start);
-    if (age >= PATCH_ACTIVE_MS) return LocaleResult::stopped;
-    const auto deadline = GetTickCount64() + (PATCH_ACTIVE_MS - age);
-    const auto plan = FindLocalePlan(reader.get(), deadline);
-    if (!plan) return plan.error();
-    if (!plan->parsed.address) {
-        rawAddress = plan->raw.address;
-        return LocaleResult::no_match;
-    }
-
-    const WinHandle writer(OpenProcess(writeAccess, FALSE, job.pid));
-    if (!writer || StartTime(writer.get()) != job.start) return LocaleResult::unreadable;
-    const auto parsed = ReadLocaleCandidate(writer.get(), plan->parsed, true);
-    const auto raw = plan->raw.address ? ReadLocaleCandidate(writer.get(), plan->raw, false) :
-                                         std::optional<DWORD>{job.target};
-    if (!parsed || !raw) return LocaleResult::unreadable;
-    if (!g_thrRunning || GetTickCount64() >= deadline || !ImageReady(job.pid, job.start)) return LocaleResult::stopped;
-    auto apply = [&](const LocaleCandidate& candidate, DWORD current) {
-        return current == job.target || WriteMemory(writer.get(), candidate.address + sizeof(DWORD),
-                                                    &job.target, sizeof(job.target));
-    };
-    if (!apply(plan->parsed, *parsed)) return LocaleResult::write_error;
-    if (!apply(plan->raw, *raw))
-        LogMsg(L"pid %lu: 已修正载入界面运行时表，原始副本写入失败", job.pid);
-    return LocaleResult::applied;
 }
 
 static DWORD WINAPI FullScanThread(LPVOID parameter) {
     const std::unique_ptr<FullScanJob> job(static_cast<FullScanJob*>(parameter));
-    std::uintptr_t rawAddress = 0;
-    LocaleResult result;
-    try {
-        result = ApplyLocale(*job, rawAddress);
-    } catch (const std::exception&) {
-        result = LocaleResult::unreadable;
+    LocaleResult result = LocaleResult::stopped;
+    FocusScanJob focus{*job, {}, 0};
+    const auto age = AgeMs(job->start);
+    if (age < PATCH_ACTIVE_MS) {
+        const auto deadline = GetTickCount64() + (PATCH_ACTIVE_MS - age);
+        const WinHandle reader(OpenProcess(readAccess, FALSE, job->pid));
+        if (reader && StartTime(reader.get()) == job->start) {
+            try {
+                auto plan = FindLocalePlan(reader.get(), deadline);
+                result = plan ? ApplyLocalePlan(*job, *plan, deadline) : plan.error();
+                if (plan && result != LocaleResult::applied && result != LocaleResult::stopped) {
+                    std::ranges::sort(plan->raw, {}, &LocaleCandidate::entry);
+                    focus.count = std::min(focus.centers.size(), plan->raw.size());
+                    for (std::size_t i = 0; i < focus.count; ++i) focus.centers[i] = plan->raw[i].entry;
+                }
+            } catch (const std::exception&) {
+                result = LocaleResult::unreadable;
+            }
+        }
     }
     const std::lock_guard lock(g_patchCS);
     g_fullScanBusy = false;
-    for (int i = 0; i < g_targetCount; ++i) {
-        auto& target = g_targets[i];
+    for (auto& target : std::span(g_targets).first(g_targetCount)) {
         if (target.pid != job->pid || target.startTime != job->start) continue;
-        if (result != target.lastResult) {
-            switch (result) {
-            case LocaleResult::no_match: LogMsg(L"pid %lu: 尚未找到载入界面运行时表", job->pid); break;
-            case LocaleResult::ambiguous: LogMsg(L"pid %lu: 找到多个载入界面候选，已停止处理", job->pid); break;
-            case LocaleResult::unreadable: LogMsg(L"pid %lu: 载入界面候选无法完整读取或复核", job->pid); break;
-            case LocaleResult::write_error: LogMsg(L"pid %lu: 载入界面写入失败", job->pid); break;
-            case LocaleResult::applied: LogMsg(L"pid %lu: 载入界面运行时表已修正", job->pid); break;
-            default: break;
-            }
-        }
-        target.lastResult = result;
-        target.parsedDone = result == LocaleResult::applied;
-        if (rawAddress && rawAddress != target.focusedAddress && g_thrRunning && AgeMs(job->start) < PATCH_ACTIVE_MS) {
-            // A nearby match triggers a full uniqueness check before either copy can be written.
-            auto focus = std::unique_ptr<FocusScanJob>(new (std::nothrow) FocusScanJob{job->pid, job->start, rawAddress});
-            if (focus && StartWorker(FocusScanThread, focus.get())) {
-                focus.release();
-                target.focusedAddress = rawAddress;
+        RecordLocaleResult(target, result);
+        if (focus.count && focus.centers[0] != target.focusedAddress && AgeMs(job->start) < PATCH_ACTIVE_MS) {
+            auto worker = std::unique_ptr<FocusScanJob>(new (std::nothrow) FocusScanJob(focus));
+            if (worker && StartWorker(FocusScanThread, worker.get())) {
+                worker.release();
+                target.focusedAddress = focus.centers[0];
                 target.focusActive = true;
                 ++g_focusScans;
             }
@@ -1370,76 +1463,28 @@ static void PatchAll(void) {
     }
     g_targetCount = alive;
 
-    BOOL anyRetail = FALSE, anyRetailLocale = FALSE, anyOther = FALSE, anyOtherReady = FALSE;
-    BOOL localeExpired = FALSE;
-    ClientKind otherKind = CK_RETAIL;
     for (int i = 0; i < count; ++i) {
-        if (std::ranges::any_of(std::span(g_targets).first(g_targetCount), [&](const auto& target) {
-                return target.pid == pids[i] && target.startTime == starts[i];
-            })) {
-            anyRetail = anyRetailLocale = TRUE;
-            continue;
-        }
-        wchar_t path[1024];
-        if (!GetProcessPath(pids[i], path, std::size(path))) {
-            anyRetail = TRUE;
-            continue;
-        }
-        const auto kind = KindFromPath(path);
-        if (kind != CK_RETAIL) {
-            if (kind != CK_FOREVER) {
-                anyOther = TRUE;
-                if (MetaForKind(kind)) {
-                    anyOtherReady = TRUE;
-                    otherKind = kind;
-                }
-            }
-            continue;
-        }
-        anyRetail = TRUE;
-        wchar_t locale[32]{};
-        if (!ReadWtfValue(path, "SET textLocale", locale, std::size(locale)) || _wcsicmp(locale, L"zhCN"))
-            continue;
-        anyRetailLocale = TRUE;
+        const auto pid = pids[i];
         const auto start = starts[i];
-        if (!start) continue;
-        if (AgeMs(start) >= PATCH_ACTIVE_MS) {
-            g_targets[g_targetCount++] = {pids[i], start, std::nullopt};
+        PinOnce(pid, start);
+        if (!start || std::ranges::any_of(std::span(g_targets).first(g_targetCount), [&](const auto& target) {
+                return target.pid == pid && target.startTime == start;
+            })) continue;
+
+        wchar_t path[1024], locale[32]{};
+        if (!GetProcessPath(pid, path, std::size(path)) || KindFromPath(path) != CK_RETAIL ||
+            !ReadWtfValue(path, "textLocale", locale, std::size(locale)) || _wcsicmp(locale, L"zhCN"))
             continue;
+        if (AgeMs(start) >= PATCH_ACTIVE_MS) {
+            g_targets[g_targetCount++] = {pid, start, std::nullopt};
+        } else {
+            LogMsg(L"检测到游戏进程 (pid %lu)", pid);
+            g_targets[g_targetCount++] = {pid, start, TargetForProcess(start)};
         }
-        LogMsg(L"检测到游戏进程 (pid %lu)", pids[i]);
-        g_targets[g_targetCount++] = {pids[i], start, TargetForProcess(start)};
-        PinOnce(pids[i]);
     }
 
     ScheduleLocaleScan();
-
-    int lastVal = 11, jackpot = 0;
-    BOOL localeDone = FALSE;
-    bool localeAmbiguous = false;
-    for (const auto& target : std::span(g_targets).first(g_targetCount)) {
-        if (target.lastResult == LocaleResult::ambiguous) localeAmbiguous = true;
-        if (target.parsedDone) localeDone = TRUE;
-        else if (AgeMs(target.startTime) >= PATCH_ACTIVE_MS) localeExpired = TRUE;
-        if (!target.target) continue;
-        if (target.target == 6) jackpot = 1;
-        else if (target.target == 2) jackpot = 2;
-        else if (target.target == 1) jackpot = 3;
-        lastVal = *target.target;
-    }
     g_gameRunning = count > 0;
-    g_retailRunning = anyRetailLocale;
-    g_retailAny = anyRetail;
-    g_otherClient = anyOther;
-    g_otherReady = anyOtherReady;
-    g_otherKind = static_cast<int>(otherKind);
-    g_lastValue = lastVal;
-    g_localeDone = localeDone;
-    g_localeAmbiguous = localeAmbiguous;
-    g_localeExpired = localeExpired;
-    if (jackpot == 1) LogMsg(L"你中奖了！扎昆守护着你！");
-    if (jackpot == 2) LogMsg(L"龙飞走了，堡垒化了…");
-    if (jackpot == 3) LogMsg(L"光源远征了…");
 }
 
 static bool AutoExitReady() {
@@ -1542,42 +1587,83 @@ static DWORD WINAPI PollThread(LPVOID) {
     }
     return 0;
 }
-// 取运行中 Wow 的区域（portal）：返回 TRUE 表示需要反和谐（portal=CN 或读取失败），
-// 非 CN 时把 portal 名写入 out（状态栏显示“US 服无需反和谐”这类文案）。
-static BOOL GetRunningPortal(wchar_t *out, size_t cap) {
-    out[0] = 0;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t path[1024], portal[32] = L"";
-        if (!GetProcessPath(pids[i], path, 1024)) continue;
-        ClientKind kind = KindFromPath(path);
-        if (!MetaForKind(kind)) continue;
-        if (!ReadWtfPortal(path, portal, 32)) return TRUE;
-        if (!out[0]) { wcsncpy(out, portal, cap - 1); out[cap - 1] = 0; }
-        if (_wcsicmp(portal, L"CN") == 0) return TRUE;
+static COLORREF BuildLatestClientStatus(wchar_t* out, std::size_t cap) {
+    PinRecord client{};
+    std::optional<LocaleTarget> locale;
+    {
+        const std::lock_guard patchLock(g_patchCS);
+        const std::lock_guard pinLock(g_pinCS);
+        const auto records = std::span(g_pinPids).first(g_pinN);
+        const auto latest = std::ranges::max_element(records, {}, &PinRecord::start);
+        if (latest == records.end()) {
+            wcscpy(out, L"游戏运行中");
+            return COL_GRAY;
+        }
+        client = *latest;
+        const auto targets = std::span(g_targets).first(g_targetCount);
+        const auto target = std::ranges::find_if(targets, [&](const auto& item) {
+            return item.pid == client.pid && item.startTime == client.start;
+        });
+        if (target != targets.end()) locale = *target;
     }
-    return FALSE;
+
+    wchar_t ui[64]{};
+    const wchar_t* anti = L"";
+    bool verified = false, issue = false;
+    if (locale) {
+        const wchar_t* status = L"";
+        switch (locale->lastResult) {
+        case LocaleResult::applied:
+            swprintf(ui, std::size(ui), L" · 界面√ %d.0", locale->target.value_or(11) + 1);
+            verified = true;
+            break;
+        case LocaleResult::write_error: status = L"界面写入失败"; break;
+        case LocaleResult::readback_unreadable: status = L"界面未读回"; break;
+        case LocaleResult::readback_mismatch: status = L"界面值不对"; break;
+        case LocaleResult::unreadable: status = L"界面候选无法复核"; break;
+        case LocaleResult::ambiguous: status = L"界面匹配有歧义"; break;
+        default:
+            if (AgeMs(client.start) >= PATCH_ACTIVE_MS) status = L"界面窗口已过";
+            break;
+        }
+        if (*status) {
+            issue = true;
+            swprintf(ui, std::size(ui), L" · %ls", status);
+        }
+    }
+    if (!client.running) {
+        const auto& report = client.report;
+        switch (report.state) {
+        case AntiState::non_cn: anti = L" · 非国服"; break;
+        case AntiState::unsupported: anti = L" · 反和谐未适配"; issue = true; break;
+        case AntiState::expired: anti = L" · 反和谐窗口已过"; issue = true; break;
+        case AntiState::checked: {
+            const int checks = (report.defaultValue == Readback::verified) + (report.cvar == Readback::verified);
+            verified |= checks > 0;
+            issue |= checks < 2;
+            if (checks == 2) anti = L" · 反和谐√";
+            else if (checks == 1) anti = L" · 反和谐部分验证";
+            else if (report.defaultValue == Readback::mismatch || report.cvar == Readback::mismatch)
+                anti = L" · 反和谐值不对";
+            else anti = L" · 反和谐未读回";
+            break;
+        }
+        }
+    }
+    const auto* meta = MetaForKind(client.kind);
+    swprintf(out, cap, L"%ls%ls%ls", meta ? meta->label : L"游戏运行中", ui, anti);
+    return issue ? COL_ORANGE : verified ? COL_GREEN : COL_GRAY;
 }
-static const wchar_t *AntiStateText(LONG st) {
-    if (st == 3) return L"非国服无需反和谐";
-    if (st == 4) return L"反和谐验证失败";
-    if (st == 5) return L"反和谐已过窗口";
-    if (st == 6) return L"等待反和谐服务对象";
-    return st == 1 ? L"反和谐" : L"反和谐处理中";
-}
+
 static void UpdateUI(void) {
     if (!g_hwnd) return;
     // 进程快照 + WTF 读取每 5 秒一次即可，窗口刷新由 1 秒 timer 驱动
     static ULONGLONG lastProbe = 0;
-    static BOOL bnetCached = FALSE, antiCached = TRUE;
-    static wchar_t portalCached[32] = L"";
+    static BOOL bnetCached = FALSE;
     ULONGLONG probeNow = GetTickCount64();
     if (probeNow - lastProbe >= 5000) {
         lastProbe = probeNow;
         bnetCached = BattleNetRunning();
-        portalCached[0] = 0;
-        antiCached = GetRunningPortal(portalCached, 32);
     }
     BOOL bnet = bnetCached;
     SetTextIfChanged(g_lblBnet, bnet ? L"战网：运行中" : L"战网：未运行");
@@ -1590,71 +1676,10 @@ static void UpdateUI(void) {
         g_hintColor = COL_ORANGE;
     }
     if (g_gameRunning) {
-        BOOL anti = antiCached;
-        wchar_t *portal = portalCached;
-        wchar_t noAnti[48] = L"非国服无需反和谐";
-        if (!anti && portal[0])
-            swprintf(noAnti, 48, L"%ls 服无需反和谐", portal);
-        BOOL did = FALSE;
-        wchar_t buf[128];
-        if (g_retailRunning) {
-            LONG st = g_kindAnti[CK_RETAIL];
-            BOOL locale = g_localeDone;
-            const wchar_t *antiText = anti ? AntiStateText(st) : noAnti;
-            const wchar_t *head = g_localeAmbiguous ? L"载入界面匹配有歧义"
-                                  : locale ? L"已生效"
-                                  : g_localeExpired ? L"已过处理窗口" : L"处理中";
-            swprintf(buf, 128, L"%ls · %ls → %d.0 · %ls", head,
-                     ChaosChecked() ? L"混乱模式" : L"载入界面版本",
-                     g_lastValue + 1, antiText);
-            SetTextIfChanged(g_lblStatus, buf);
-            did = locale && !g_localeAmbiguous && (!anti || st == 1);
-        } else if (g_retailAny) {
-            // 正式服但 textLocale 不是 zhCN：只做反和谐，载入界面跟着语言走不用管
-            LONG st = g_kindAnti[CK_RETAIL];
-            if (!anti) {
-                swprintf(buf, 128, L"游戏运行中 · %ls", noAnti);
-                SetTextIfChanged(g_lblStatus, buf);
-            } else if (st != 1) {
-                swprintf(buf, 128, L"游戏运行中 · %ls（正式服）", AntiStateText(st));
-                SetTextIfChanged(g_lblStatus, buf);
-            } else {
-                SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（正式服）");
-                did = TRUE;
-            }
-        } else if (g_otherClient) {
-            LONG st = (LONG)g_kindAnti[g_otherKind];
-            if (!g_otherReady) {
-                SetTextIfChanged(g_lblStatus, L"游戏运行中 · 该客户端尚未适配");
-            } else {
-                const ClientMeta *cm = MetaForKind(static_cast<ClientKind>(g_otherKind.load()));
-                const wchar_t *label = cm ? cm->label : L"客户端";
-                if (!anti) {
-                    swprintf(buf, 128, L"游戏运行中 · %ls · %ls", label, noAnti);
-                    SetTextIfChanged(g_lblStatus, buf);
-                } else if (st != 1) {
-                    swprintf(buf, 128, L"游戏运行中 · %ls · %ls", label, AntiStateText(st));
-                    SetTextIfChanged(g_lblStatus, buf);
-                } else {
-                    swprintf(buf, 128, L"已生效 · 反和谐（%ls）", label);
-                    SetTextIfChanged(g_lblStatus, buf);
-                    did = TRUE;
-                }
-            }
-        } else {
-            LONG st = g_kindAnti[CK_FOREVER];
-            if (!anti) {
-                swprintf(buf, 128, L"游戏运行中 · %ls（无限服）", noAnti);
-                SetTextIfChanged(g_lblStatus, buf);
-            } else if (st != 1) {
-                swprintf(buf, 128, L"游戏运行中 · %ls（无限服）", AntiStateText(st));
-                SetTextIfChanged(g_lblStatus, buf);
-            } else {
-                SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（无限服）");
-                did = TRUE;
-            }
-        }
-        SetDot(g_dotStatus, &g_statusColor, did ? COL_GREEN : COL_GRAY);
+        wchar_t status[256];
+        const auto color = BuildLatestClientStatus(status, std::size(status));
+        SetTextIfChanged(g_lblStatus, status);
+        SetDot(g_dotStatus, &g_statusColor, color);
     } else {
         SetTextIfChanged(g_lblStatus, L"等待游戏启动…");
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
@@ -2093,6 +2118,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide();
         }
         return 0;
+    case WM_SHOW_EXISTING:
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        TrayHide();
+        return 0;
     case WM_CLOSE:
 
         ShowWindow(hwnd, SW_HIDE);
@@ -2143,6 +2174,22 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    const WinHandle instance(CreateMutexW(nullptr, TRUE, L"Local\\CNWoWPatcher_SingleInstance"));
+    const auto instanceError = GetLastError();
+    if (!instance) return 1;
+    if (instanceError == ERROR_ALREADY_EXISTS) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (const auto existing = FindWindowW(L"CNWoWPatcherMain", nullptr)) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(existing, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
+                break;
+            }
+            Sleep(50);
+        }
+        return 0;
+    }
     PinLog("session start pid=%lu", GetCurrentProcessId());
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");

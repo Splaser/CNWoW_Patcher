@@ -1,7 +1,9 @@
 #include "auto_exit.hpp"
+#include "locale_layout.hpp"
 #include "offset_scan.hpp"
 #include "pin_log.hpp"
 #include "service_values.hpp"
+#include "wtf_config.hpp"
 
 #include <windows.h>
 
@@ -299,6 +301,81 @@ void TestAutoExit() {
     Check(!ShouldAutoExit(completed, true), "exited while a locale worker was still running");
     Check(ShouldAutoExit(completed, false), "did not exit after completing successful patch work");
 }
+
+void TestWtfConfig() {
+    constexpr std::string_view config =
+        "\xEF\xBB\xBFSET portal \"US\"\r\n"
+        "# SET portal \"EU\"\n"
+        "  set \tPoRtAl CN\r\n"
+        "SET textLocale \"zhCN\"\n"
+        "SET portalBackup \"KR\"\n";
+    Check(FindWtfValue(config, "portal") == "CN", "did not read the last matching SET command");
+    Check(FindWtfValue(config, "textLocale") == "zhCN", "did not parse a quoted Locale value");
+    Check(!FindWtfValue("SET portal CN\nSET portal \"US", "portal"), "used an old value after a malformed SET");
+    Check(!FindWtfValue("SET portal CN\nSET portal", "portal"), "ignored a missing value in the last SET");
+    Check(!FindWtfValue("prefix SET portal CN\nSETportal CN", "portal"), "accepted a command outside the line start");
+}
+
+void TestLocaleLayouts() {
+    std::array<std::uint8_t, 0x8000> bytes{};
+    const auto put = [&](std::size_t at, auto value) { std::memcpy(bytes.data() + at, &value, sizeof(value)); };
+    constexpr auto row = (0ULL << 32) | 6;
+    constexpr std::size_t raw = 0x20, parsed = 0x2010, cluster = 0x3800;
+    put(raw, row);
+    put(raw + 8, localePair91);
+    put(raw + 16, localePair161);
+    Check(MatchLocaleEntry(bytes, raw, LocaleLayout::raw) == 0, "did not recognize a raw row with expansion zero");
+
+    put(parsed, row);
+    for (std::size_t slot = 1; slot < 8; ++slot) put(parsed + slot * 8, localeEmpty);
+    Check(!MatchLocaleEntry(bytes, parsed, LocaleLayout::nearby), "accepted a table without neighboring layouts");
+    put(cluster, localePair91);
+    put(cluster + 8, localePair161);
+    put(cluster + 16, localeEmpty);
+    Check(MatchLocaleEntry(bytes, parsed, LocaleLayout::nearby) == 0, "missed the wide-distance expansion table");
+    put(parsed + 16, 0ULL);
+    Check(!MatchLocaleEntry(bytes, parsed, LocaleLayout::nearby), "accepted a wide match with missing empty slots");
+    put(parsed + 0x20, localePair65);
+    put(parsed + 0x28, localePair84);
+    Check(MatchLocaleEntry(bytes, parsed, LocaleLayout::nearby) == 0, "missed the tight Locale table match");
+
+    std::array<std::uint8_t, 34> block{};
+    block[0] = block[16] = 0x06;
+    block[13] = block[33] = 0x40;
+    std::vector<std::size_t> anchors;
+    VisitLocaleAnchors(block, [&](std::size_t at) { anchors.push_back(at); });
+    Check(anchors == std::vector<std::size_t>{0, 13, 16, 33}, "missed an anchor at a vector boundary or in the tail");
+}
+
+void TestLocaleDescriptor() {
+    constexpr std::array<std::uintptr_t, 3> pointers{0x1110000, 0x2220000, 0x3330000};
+    std::array<std::array<std::uint64_t, 4>, 3> maps{{
+        {localeEmpty, (11ULL << 32) | 6, localeEmpty, localeEmpty},
+        {localePair161, localeEmpty, localePair91, localeEmpty},
+        {localePair65, localeEmpty, localeEmpty, localePair84},
+    }};
+    std::array<std::uint8_t, localeDescriptorSize> desc{};
+    const auto put = [&](std::size_t at, auto value) { std::memcpy(desc.data() + at, &value, sizeof(value)); };
+    for (std::size_t i = 0; i < pointers.size(); ++i) {
+        put(i * 0x28, 0x3F400000u);
+        put(i * 0x28 + 8, 4ULL);
+        put(i * 0x28 + 16, pointers[i]);
+        put(i * 0x28 + 24, i == 0 ? 1ULL : 2ULL);
+    }
+    const auto reader = [&](std::uintptr_t address, std::span<std::uint64_t> output) {
+        const auto it = std::ranges::find(pointers, address);
+        if (it == pointers.end() || output.size() != maps.front().size()) return false;
+        std::ranges::copy(maps[it - pointers.begin()], output.begin());
+        return true;
+    };
+    Check(MatchLocaleDescriptor(desc, reader) == std::pair{pointers[0] + 8, 11u},
+          "missed a descriptor pointing to discontiguous maps");
+    put(24, 2ULL);
+    maps[0][0] = 6;
+    Check(!MatchLocaleDescriptor(desc, reader), "accepted duplicate expansion keys");
+    maps[0][0] = localeEmpty;
+    Check(!MatchLocaleDescriptor(desc, reader), "accepted a descriptor whose bucket count disagreed with its map");
+}
 } // namespace
 
 int main() {
@@ -311,4 +388,7 @@ int main() {
     TestServiceValues();
     TestPinLogRetention();
     TestAutoExit();
+    TestWtfConfig();
+    TestLocaleLayouts();
+    TestLocaleDescriptor();
 }
