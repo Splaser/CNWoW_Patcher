@@ -2,6 +2,7 @@
 #include "locale_layout.hpp"
 #include "offset_scan.hpp"
 #include "pin_log.hpp"
+#include "pin_timing.hpp"
 #include "service_values.hpp"
 #include "wtf_config.hpp"
 
@@ -343,8 +344,37 @@ void TestLocaleLayouts() {
     block[0] = block[16] = 0x06;
     block[13] = block[33] = 0x40;
     std::vector<std::size_t> anchors;
-    VisitLocaleAnchors(block, [&](std::size_t at) { anchors.push_back(at); });
+    VisitLocaleAnchors(block, block.size(), std::nullopt,
+                       [&](std::size_t at, LocaleAnchor) { anchors.push_back(at); });
     Check(anchors == std::vector<std::size_t>{0, 13, 16, 33}, "missed an anchor at a vector boundary or in the tail");
+}
+
+void TestLocalePrefixes() {
+    const auto prefixes = ParseLocalePrefixes(L"0x0600, 0x403F");
+    Check(prefixes && prefixes == ParseLocalePrefixes(L"06 00, 40 3F"), "INI prefix formats disagree");
+    Check(!ParseLocalePrefixes(L"") && !ParseLocalePrefixes(L"0x0600, xyz") &&
+          !ParseLocalePrefixes(L"06 00 40 3F 01"), "accepted a missing or malformed INI prefix");
+
+    std::array<std::uint8_t, 34> bytes{};
+    bytes[2] = 0x06;
+    bytes[3] = 0xFF;
+    bytes[15] = 0x06;
+    bytes[32] = 0x40;
+    bytes[33] = 0x3F;
+    std::vector<std::pair<std::size_t, LocaleAnchor>> found;
+    VisitLocaleAnchors(bytes, 33, prefixes, [&](std::size_t at, LocaleAnchor kind) { found.emplace_back(at, kind); });
+    Check(found == std::vector<std::pair<std::size_t, LocaleAnchor>>{
+          {15, LocaleAnchor::entry}, {32, LocaleAnchor::descriptor}}, "pair filter mishandled SIMD or chunk boundaries");
+}
+
+void TestPinRetry() {
+    Check(patchWindowMs == 20000 && fullWriteWindowMs == 10000 && slowWriteIntervalMs == 50,
+          "startup pacing differs from upstream");
+    Check(!ShouldRetryPin(true, true, 2000, 4000), "started a duplicate worker");
+    Check(!ShouldRetryPin(false, false, 2000, 4000), "retried a terminal validation result");
+    Check(!ShouldRetryPin(false, true, 999, 4000), "retried before the throttle elapsed");
+    Check(!ShouldRetryPin(false, true, 1000, 20000), "retried after the startup window");
+    Check(ShouldRetryPin(false, true, 1000, 4000), "failed to retry a transient failure");
 }
 
 void TestLocaleDescriptor() {
@@ -393,5 +423,7 @@ int main() {
     TestAutoExit();
     TestWtfConfig();
     TestLocaleLayouts();
+    TestLocalePrefixes();
+    TestPinRetry();
     TestLocaleDescriptor();
 }

@@ -8,6 +8,7 @@
 #include <emmintrin.h>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 
 inline constexpr std::size_t localeWideRadius = 0x4000;
@@ -19,6 +20,43 @@ inline constexpr std::uint64_t localePair91 = (1ULL << 32) | 9;
 inline constexpr std::uint64_t localePair161 = (1ULL << 32) | 16;
 
 enum class LocaleLayout { raw, nearby, descriptor };
+enum class LocaleAnchor { entry, descriptor };
+using LocalePrefixes = std::array<std::array<std::uint8_t, 2>, 2>;
+
+inline std::optional<LocalePrefixes> ParseLocalePrefixes(std::wstring_view text) {
+    std::array<unsigned, 4> numbers{};
+    std::size_t count = 0;
+    const auto separator = [](wchar_t ch) { return ch == L',' || ch == L' ' || ch == L'\t'; };
+    while (!text.empty()) {
+        if (separator(text.front())) {
+            text.remove_prefix(1);
+            continue;
+        }
+        if (text.front() == L';') break;
+        if (count == numbers.size()) return std::nullopt;
+        if (text.starts_with(L"0x") || text.starts_with(L"0X")) text.remove_prefix(2);
+        unsigned value = 0;
+        std::size_t digits = 0;
+        while (!text.empty() && !separator(text.front()) && text.front() != L';') {
+            const auto ch = text.front();
+            const int nibble = ch >= L'0' && ch <= L'9' ? ch - L'0' :
+                               ch >= L'a' && ch <= L'f' ? ch - L'a' + 10 :
+                               ch >= L'A' && ch <= L'F' ? ch - L'A' + 10 : -1;
+            if (nibble < 0 || ++digits > 4) return std::nullopt;
+            value = value * 16 + static_cast<unsigned>(nibble);
+            text.remove_prefix(1);
+        }
+        if (!digits) return std::nullopt;
+        numbers[count++] = value;
+    }
+    if (count == 2)
+        return LocalePrefixes{{{static_cast<std::uint8_t>(numbers[0] >> 8), static_cast<std::uint8_t>(numbers[0])},
+                               {static_cast<std::uint8_t>(numbers[1] >> 8), static_cast<std::uint8_t>(numbers[1])}}};
+    if (count == 4 && std::ranges::all_of(numbers, [](unsigned value) { return value <= 0xFF; }))
+        return LocalePrefixes{{{static_cast<std::uint8_t>(numbers[0]), static_cast<std::uint8_t>(numbers[1])},
+                               {static_cast<std::uint8_t>(numbers[2]), static_cast<std::uint8_t>(numbers[3])}}};
+    return std::nullopt;
+}
 
 template<class T>
 inline T LocaleField(std::span<const std::uint8_t> bytes, std::size_t offset) {
@@ -117,16 +155,36 @@ inline std::optional<std::pair<std::uintptr_t, std::uint32_t>> MatchLocaleDescri
 }
 
 template<class Visit>
-inline void VisitLocaleAnchors(std::span<const std::uint8_t> bytes, Visit visit) {
-    const auto six = _mm_set1_epi8(0x06);
-    const auto forty = _mm_set1_epi8(0x40);
+inline void VisitLocaleAnchors(std::span<const std::uint8_t> bytes, std::size_t scan,
+                               const std::optional<LocalePrefixes>& prefixes, Visit visit) {
+    const auto entry = _mm_set1_epi8(prefixes ? (*prefixes)[0][0] : 0x06);
+    const auto desc = _mm_set1_epi8(prefixes ? (*prefixes)[1][0] : 0x40);
     std::size_t i = 0;
-    for (; i + 16 <= bytes.size(); i += 16) {
+    scan = std::min(scan, bytes.size() - (prefixes && !bytes.empty()));
+    for (; i + 16 <= scan; i += 16) {
         const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes.data() + i));
-        auto mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(
-            _mm_cmpeq_epi8(block, six), _mm_cmpeq_epi8(block, forty))));
-        for (; mask; mask &= mask - 1) visit(i + std::countr_zero(mask));
+        auto a = _mm_cmpeq_epi8(block, entry);
+        auto b = _mm_cmpeq_epi8(block, desc);
+        if (prefixes) {
+            const auto next = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes.data() + i + 1));
+            a = _mm_and_si128(a, _mm_cmpeq_epi8(next, _mm_set1_epi8((*prefixes)[0][1])));
+            b = _mm_and_si128(b, _mm_cmpeq_epi8(next, _mm_set1_epi8((*prefixes)[1][1])));
+        }
+        const auto entries = static_cast<unsigned>(_mm_movemask_epi8(a));
+        const auto descriptors = static_cast<unsigned>(_mm_movemask_epi8(b));
+        for (auto mask = entries | descriptors; mask; mask &= mask - 1) {
+            const auto shift = std::countr_zero(mask);
+            if (entries & (1u << shift)) visit(i + shift, LocaleAnchor::entry);
+            if (descriptors & (1u << shift)) visit(i + shift, LocaleAnchor::descriptor);
+        }
     }
-    for (; i < bytes.size(); ++i)
-        if (bytes[i] == 0x06 || bytes[i] == 0x40) visit(i);
+    for (; i < scan; ++i) {
+        if (prefixes) {
+            if (bytes[i] == (*prefixes)[0][0] && bytes[i + 1] == (*prefixes)[0][1]) visit(i, LocaleAnchor::entry);
+            if (bytes[i] == (*prefixes)[1][0] && bytes[i + 1] == (*prefixes)[1][1]) visit(i, LocaleAnchor::descriptor);
+        } else {
+            if (bytes[i] == 0x06) visit(i, LocaleAnchor::entry);
+            if (bytes[i] == 0x40) visit(i, LocaleAnchor::descriptor);
+        }
+    }
 }
