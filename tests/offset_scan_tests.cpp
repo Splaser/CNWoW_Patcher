@@ -363,10 +363,13 @@ void TestLocaleDescriptor() {
         put(i * 0x28 + 24, i == 0 ? 1ULL : 2ULL);
     }
     const auto reader = [&](std::uintptr_t address, std::span<std::uint64_t> output) {
-        const auto it = std::ranges::find(pointers, address);
-        if (it == pointers.end() || output.size() != maps.front().size()) return false;
-        std::ranges::copy(maps[it - pointers.begin()], output.begin());
-        return true;
+        if (output.size() != maps.front().size()) return false;
+        for (std::size_t i = 0; i < pointers.size(); ++i) {
+            if (pointers[i] != address) continue;
+            std::ranges::copy(maps[i], output.begin());
+            return true;
+        }
+        return false;
     };
     Check(MatchLocaleDescriptor(desc, reader) == std::pair{pointers[0] + 8, 11u},
           "missed a descriptor pointing to discontiguous maps");
