@@ -34,6 +34,8 @@ add_custom_target(patcher_files ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/CN-WoW Patcher.ini" "$<TARGET_FILE_DIR:patcher>"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE" "$<TARGET_FILE_DIR:patcher>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${zydis_SOURCE_DIR}/LICENSE" "$<TARGET_FILE_DIR:patcher>/LICENSE-Zydis.txt"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${zydis_SOURCE_DIR}/dependencies/zycore/LICENSE" "$<TARGET_FILE_DIR:patcher>/LICENSE-Zycore.txt"

@@ -10,6 +10,7 @@
 #include <tlhelp32.h>
 #include <winreg.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <io.h>
 #include <share.h>
 #include <stdio.h>
@@ -55,11 +56,10 @@
 #define COL_GREEN    RGB(0x35,0xC4,0x7A)
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
-#define APP_VER  L"v1.29.0"
+#define COL_GOLD     RGB(0xFF,0xD7,0x00)
+#define APP_VER  L"v1.31.0"
 #define APP_AUTH L"Adavak"
 
-#define IDC_BNET_DOT   1001
-#define IDC_BNET_LBL   1002
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
 #define IDC_STATUS_LBL 1005
@@ -76,7 +76,7 @@
 
 static HWND g_hwnd;
 static std::atomic<HWND> g_hwndLog{};
-static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_chkChaos, g_lblHint;
+static HWND g_btnStart, g_lblStatus, g_dotStatus, g_chkChaos, g_lblHint, g_chaosTip;
 static bool g_autoExit = false;
 static bool g_autoExitCancelled = false;
 static std::optional<LocalePrefixes> g_localePrefixes;
@@ -85,12 +85,9 @@ static int g_slidePos = 0, g_slideDown = 0;
 static ULONGLONG g_slideCloseAt = 0;
 static constexpr UINT_PTR SLIDE_TIMER = 2;
 static constexpr ULONGLONG SLIDE_CLOSE_MS = 20000;
-static const wchar_t* g_notice = nullptr;
-static ULONGLONG g_noticeUntil = 0;
 static GdiObject<HFONT> g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static GdiObject<HBRUSH> g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
-static std::atomic<BOOL> g_gameRunning{FALSE};
 static COLORREF g_hintColor = COL_ORANGE;
 static std::atomic<BOOL> g_logOpen{FALSE};
 static std::mutex g_logCS;
@@ -141,24 +138,25 @@ static int TargetForProcess(ULONGLONG startTime) {
 }
 
 #define MAX_PROC 16
-// 进程启动窗口结束后只保留新进程监视。
+// 写入限于进程启动窗口；超时后只读检测。
 static constexpr ULONGLONG PATCH_ACTIVE_MS = patchWindowMs;
 enum class LocaleResult { pending, no_match, ambiguous, unreadable, write_error, readback_unreadable, readback_mismatch, applied, stopped };
 struct LocaleTarget {
     DWORD pid;
     ULONGLONG startTime;
-    std::optional<int> target;
+    int target;
     ULONGLONG lastScan{};
     std::uintptr_t focusedAddress{};
     bool focusActive{};
     bool parsedDone{};
+    bool probeFinished{};
     LocaleResult lastResult{LocaleResult::pending};
 };
 static LocaleTarget g_targets[MAX_PROC];
 static int g_targetCount = 0;
 typedef enum { CK_RETAIL, CK_FOREVER, CK_CLASSIC_ERA, CK_ANNIVERSARY, CK_CLASSIC_TITAN, CK_CLASSIC, CK_NONE } ClientKind;
 
-enum class AntiState { non_cn, unsupported, expired, access_failed, checked };
+enum class AntiState { non_cn, unsupported, access_failed, checked };
 enum class Readback { unreadable, mismatch, verified };
 struct UncensorReport {
     AntiState state{AntiState::unsupported};
@@ -369,11 +367,6 @@ static ULONGLONG StartTime(HANDLE process) {
 static ULONGLONG GetProcStartTime(DWORD pid) {
     const WinHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     return process ? StartTime(process.get()) : 0;
-}
-
-static BOOL BattleNetRunning(void) {
-    DWORD pids[16];
-    return FindProcesses(IsBnetName, pids, 16) > 0;
 }
 
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
@@ -835,6 +828,34 @@ static const wchar_t* ScanErrorText(ScanError error) {
 
 struct PinJob { DWORD pid; ULONGLONG start; };
 
+static void ReadUncensorStatus(HANDLE reader, DWORD pid, std::uintptr_t base, const ResolvedOffsets& offsets,
+                               UncensorReport& report, const ServiceState* state = nullptr, bool ambiguous = false) {
+    BYTE value{};
+    if (ReadMemory(reader, base + offsets.offsets.uncensor_rva, &value, sizeof(value)))
+        report.defaultValue = value == 0 ? Readback::verified : Readback::mismatch;
+
+    std::array<std::uint32_t, serviceZero.size()> cvar{};
+    if (!ambiguous) {
+        const auto derived = ServiceObject(reader, base, offsets.offsets.svc_rva);
+        const auto fallback = ServiceObject(reader, base, offsets.fallback_svc_rva);
+        if (!(derived && fallback && derived != fallback)) {
+            const auto object = derived ? derived : fallback;
+            auto field = state && state->object == object ? state->valueOffset : 0;
+            if (object && !field) {
+                std::array<std::uint32_t, 0x160 / sizeof(std::uint32_t)> fields{};
+                const auto length = ReadObjectPrefix(reader, object, fields.data(), sizeof(fields));
+                const auto snapshot = std::span(fields).first(length / sizeof(fields[0]));
+                field = FindServiceValueOffset(snapshot, offsets.offsets.svc_value_off).value_or(0);
+            }
+            if (object && field && ReadMemory(reader, object + field, cvar.data(), sizeof(cvar)))
+                report.cvar = cvar == serviceZero ? Readback::verified : Readback::mismatch;
+        }
+    }
+    report.state = AntiState::checked;
+    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u", pid,
+           static_cast<int>(report.defaultValue), static_cast<int>(report.cvar), cvar[0], cvar[1], cvar[2]);
+}
+
 static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     const auto pid = job.pid;
     const auto accessFailure = [&](const char* stage, DWORD error) {
@@ -863,12 +884,11 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     const auto* fallback = OffForKind(kind);
     if (!fallback) return false;
     const auto initialAge = AgeMs(created);
-    if (initialAge >= PATCH_ACTIVE_MS) {
-        report.state = AntiState::expired;
-        return false;
-    }
-    const auto end = GetTickCount64() + (PATCH_ACTIVE_MS - initialAge);
-    const auto fullEnd = end - (PATCH_ACTIVE_MS - fullWriteWindowMs);
+    const auto now = GetTickCount64();
+    const auto end = initialAge < PATCH_ACTIVE_MS ? now + (PATCH_ACTIVE_MS - initialAge) : now;
+    const auto fullEnd = initialAge < fullWriteWindowMs ? now + (fullWriteWindowMs - initialAge) : now;
+    const bool verifyOnly = initialAge >= PATCH_ACTIVE_MS;
+    const auto readEnd = verifyOnly ? now + 2500 : end;
 
     wchar_t portal[32]{};
     const bool knownPortal = ReadWtfPortal(path, portal, std::size(portal));
@@ -900,14 +920,14 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
 
     std::expected<ResolvedOffsets, ScanError> scanned = std::unexpected(ScanError::unreadable);
     std::uintptr_t base = 0;
-    const auto scanEnd = std::min(GetTickCount64() + 2500, end);
+    const auto scanEnd = std::min(GetTickCount64() + 2500, readEnd);
     const MemoryReader read = [&](auto address, auto bytes) {
-        return g_thrRunning && GetTickCount64() < end &&
+        return g_thrRunning && GetTickCount64() < readEnd &&
                ReadMemory(reader.get(), address, bytes.data(), bytes.size());
     };
     try {
         do {
-            if (!g_thrRunning || GetTickCount64() >= end) return false;
+            if (!g_thrRunning || GetTickCount64() >= readEnd) return false;
             base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
             if (base) scanned = ScanOffsets(read, base, *fallback, std::span(fileHeaders).first(headerSize));
             if (scanned) break;
@@ -933,8 +953,8 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         return false;
     }
     const auto elapsed = AgeMs(created);
-    if (GetTickCount64() >= end) {
-        report.state = AntiState::expired;
+    if (verifyOnly || GetTickCount64() >= end) {
+        ReadUncensorStatus(reader.get(), pid, base, *scanned, report);
         return false;
     }
 
@@ -1043,18 +1063,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     if (writerFailed && !finishedWindow && WaitForSingleObject(writer.get(), 0) == WAIT_TIMEOUT)
         return accessFailure("write-default", writerError);
 
-    BYTE defaultValue{};
-    if (ReadMemory(reader.get(), address, &defaultValue, sizeof(defaultValue)))
-        report.defaultValue = defaultValue == 0 ? Readback::verified : Readback::mismatch;
-    std::array<std::uint32_t, serviceZero.size()> cvar{};
-    if (!ambiguousService && state.object && state.valueOffset &&
-        (ServiceObject(reader.get(), base, offsets.svc_rva) == state.object ||
-         ServiceObject(reader.get(), base, scanned->fallback_svc_rva) == state.object) &&
-        ReadMemory(reader.get(), state.object + state.valueOffset, cvar.data(), sizeof(cvar)))
-        report.cvar = cvar == serviceZero ? Readback::verified : Readback::mismatch;
-    report.state = AntiState::checked;
-    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u", pid,
-           static_cast<int>(report.defaultValue), static_cast<int>(report.cvar), cvar[0], cvar[1], cvar[2]);
+    ReadUncensorStatus(reader.get(), pid, base, *scanned, report, &state, ambiguousService);
     return finishedWindow && writes && !writerFailed && !ambiguousService &&
            report.defaultValue == Readback::verified && report.cvar == Readback::verified;
 }
@@ -1121,12 +1130,6 @@ static BOOL PinOnce(DWORD pid, ULONGLONG start) {
             pin = &g_pinPids[g_pinN++];
         }
         *pin = PinRecord{pid, start};
-        if (age >= PATCH_ACTIVE_MS) {
-            wchar_t path[1024]{};
-            if (GetProcessPath(pid, path, std::size(path))) pin->kind = KindFromPath(path);
-            pin->report.state = AntiState::expired;
-            return FALSE;
-        }
     }
     pin->lastAttempt = now;
     auto job = std::unique_ptr<PinJob>(new (std::nothrow) PinJob{pid, start});
@@ -1300,7 +1303,7 @@ static std::expected<LocalePlan, LocaleResult> FindLocalePlan(
     return plan;
 }
 
-struct FullScanJob { DWORD pid; ULONGLONG start; DWORD target; };
+struct FullScanJob { DWORD pid; ULONGLONG start; DWORD target; bool verifyOnly; };
 struct FocusScanJob {
     FullScanJob client;
     std::array<std::uintptr_t, 4> centers;
@@ -1365,7 +1368,19 @@ static LocaleResult ApplyLocalePlan(const FullScanJob& job, const LocalePlan& pl
     return result;
 }
 
-static void RecordLocaleResult(LocaleTarget& target, LocaleResult result) {
+static LocaleResult VerifyLocalePlan(HANDLE reader, const FullScanJob& job, const LocalePlan& plan, ULONGLONG deadline) {
+    bool readMismatch = false;
+    for (const auto& candidate : plan.parsed) {
+        if (!g_thrRunning || GetTickCount64() >= deadline) break;
+        const auto current = ReadLocaleCandidate(reader, candidate);
+        if (!current) continue;
+        if (*current == job.target) return LocaleResult::applied;
+        readMismatch = true;
+    }
+    return readMismatch ? LocaleResult::readback_mismatch : LocaleResult::readback_unreadable;
+}
+
+static void RecordLocaleResult(LocaleTarget& target, LocaleResult result, bool verifyOnly = false) {
     if (result == target.lastResult || target.parsedDone) return;
     switch (result) {
     case LocaleResult::no_match: LogMsg(L"pid %lu: 尚未找到载入界面运行时表", target.pid); break;
@@ -1381,7 +1396,7 @@ static void RecordLocaleResult(LocaleTarget& target, LocaleResult result) {
         if (target.lastResult != LocaleResult::pending) return;
     }
     target.lastResult = result;
-    target.parsedDone = result == LocaleResult::applied;
+    target.parsedDone = !verifyOnly && result == LocaleResult::applied;
 }
 
 static DWORD WINAPI FocusScanThread(LPVOID parameter) {
@@ -1433,28 +1448,40 @@ static DWORD WINAPI FullScanThread(LPVOID parameter) {
     LocaleResult result = LocaleResult::stopped;
     FocusScanJob focus{*job, {}, 0};
     const auto age = AgeMs(job->start);
-    if (age < PATCH_ACTIVE_MS) {
-        const auto deadline = GetTickCount64() + (PATCH_ACTIVE_MS - age);
+    if (job->verifyOnly || age < PATCH_ACTIVE_MS) {
+        const auto budget = job->verifyOnly ? 5000 : PATCH_ACTIVE_MS - age;
+        const auto deadline = GetTickCount64() + budget;
         const WinHandle reader(OpenProcess(readAccess, FALSE, job->pid));
         if (reader && StartTime(reader.get()) == job->start) {
             try {
                 auto plan = FindLocalePlan(reader.get(), deadline);
-                result = plan ? ApplyLocalePlan(*job, *plan, deadline) : plan.error();
-                if (plan && result != LocaleResult::applied && result != LocaleResult::stopped) {
-                    std::ranges::sort(plan->raw, {}, &LocaleCandidate::entry);
-                    focus.count = std::min(focus.centers.size(), plan->raw.size());
-                    for (std::size_t i = 0; i < focus.count; ++i) focus.centers[i] = plan->raw[i].entry;
+                if (!plan) {
+                    result = plan.error();
+                } else if (job->verifyOnly) {
+                    result = VerifyLocalePlan(reader.get(), *job, *plan, deadline);
+                } else {
+                    result = ApplyLocalePlan(*job, *plan, deadline);
+                    if (result != LocaleResult::applied && result != LocaleResult::stopped) {
+                        std::ranges::sort(plan->raw, {}, &LocaleCandidate::entry);
+                        focus.count = std::min(focus.centers.size(), plan->raw.size());
+                        for (std::size_t i = 0; i < focus.count; ++i) focus.centers[i] = plan->raw[i].entry;
+                    }
                 }
             } catch (const std::exception&) {
                 result = LocaleResult::unreadable;
             }
+        } else {
+            result = LocaleResult::unreadable;
         }
     }
+    if (job->verifyOnly && (result == LocaleResult::unreadable || result == LocaleResult::stopped))
+        result = LocaleResult::readback_unreadable;
     const std::lock_guard lock(g_patchCS);
     g_fullScanBusy = false;
     for (auto& target : std::span(g_targets).first(g_targetCount)) {
         if (target.pid != job->pid || target.startTime != job->start) continue;
-        RecordLocaleResult(target, result);
+        RecordLocaleResult(target, result, job->verifyOnly);
+        if (job->verifyOnly) target.probeFinished = true;
         if (focus.count && focus.centers[0] != target.focusedAddress && AgeMs(job->start) < PATCH_ACTIVE_MS) {
             auto worker = std::unique_ptr<FocusScanJob>(new (std::nothrow) FocusScanJob(focus));
             if (worker && StartWorker(FocusScanThread, worker.get())) {
@@ -1474,21 +1501,24 @@ static DWORD WINAPI FullScanThread(LPVOID parameter) {
 static void ScheduleLocaleScan() {
     if (g_fullScanBusy || !g_thrRunning) return;
     const auto now = GetTickCount64();
-    for (int offset = 0; offset < g_targetCount; ++offset) {
-        const int i = (g_scanTurn + offset) % g_targetCount;
-        auto& target = g_targets[i];
-        if (!target.target || target.parsedDone || target.focusActive || target.lastResult == LocaleResult::ambiguous ||
-            AgeMs(target.startTime) >= PATCH_ACTIVE_MS || (target.lastScan && now - target.lastScan < 1000) ||
-            !ImageReady(target.pid, target.startTime))
-            continue;
-        target.lastScan = now;
-        auto job = std::unique_ptr<FullScanJob>(
-            new (std::nothrow) FullScanJob{target.pid, target.startTime, static_cast<DWORD>(*target.target)});
-        if (job && StartWorker(FullScanThread, job.get())) {
+    // Spend the active write window on newly launched clients first.
+    for (const bool verifyOnly : {false, true}) {
+        for (int offset = 0; offset < g_targetCount; ++offset) {
+            const int i = (g_scanTurn + offset) % g_targetCount;
+            auto& target = g_targets[i];
+            const auto expired = AgeMs(target.startTime) >= PATCH_ACTIVE_MS;
+            if (expired != verifyOnly || target.parsedDone || target.focusActive || target.probeFinished) continue;
+            if (!verifyOnly && (target.lastResult == LocaleResult::ambiguous ||
+                (target.lastScan && now - target.lastScan < 1000) || !ImageReady(target.pid, target.startTime)))
+                continue;
+            auto job = std::unique_ptr<FullScanJob>(new (std::nothrow) FullScanJob{
+                target.pid, target.startTime, static_cast<DWORD>(target.target), verifyOnly});
+            if (!job || !StartWorker(FullScanThread, job.get())) continue;
             job.release();
+            target.lastScan = now;
             g_fullScanBusy = true;
             g_scanTurn = (i + 1) % g_targetCount;
-            break;
+            return;
         }
     }
 }
@@ -1521,16 +1551,11 @@ static void PatchAll(void) {
         if (!GetProcessPath(pid, path, std::size(path)) || KindFromPath(path) != CK_RETAIL ||
             !ReadWtfValue(path, "textLocale", locale, std::size(locale)) || _wcsicmp(locale, L"zhCN"))
             continue;
-        if (AgeMs(start) >= PATCH_ACTIVE_MS) {
-            g_targets[g_targetCount++] = {pid, start, std::nullopt};
-        } else {
-            LogMsg(L"检测到游戏进程 (pid %lu)", pid);
-            g_targets[g_targetCount++] = {pid, start, TargetForProcess(start)};
-        }
+        LogMsg(L"检测到游戏进程 (PID %lu)", pid);
+        g_targets[g_targetCount++] = {pid, start, TargetForProcess(start)};
     }
 
     ScheduleLocaleScan();
-    g_gameRunning = count > 0;
 }
 
 static bool AutoExitReady() {
@@ -1600,7 +1625,7 @@ static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
     SetBkMode(hdc, TRANSPARENT);
-    if (id == IDC_STATUS_LBL || id == IDC_BNET_LBL || id == IDC_HINT_LBL || id == IDC_TOP_LBL) {
+    if (id == IDC_STATUS_LBL || id == IDC_HINT_LBL || id == IDC_TOP_LBL) {
         if (id == IDC_HINT_LBL) SetTextColor(hdc, g_hintColor);
         else if (id == IDC_TOP_LBL) SetTextColor(hdc, COL_MUTED);
         else SetTextColor(hdc, COL_TEXT);
@@ -1612,7 +1637,7 @@ static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     }
     return DefWindowProcW(hwnd, WM_CTLCOLORBTN, (WPARAM)hdc, (LPARAM)child);
 }
-static COLORREF g_bnetColor = COL_GRAY, g_statusColor = COL_GRAY;
+static COLORREF g_statusColor = COL_GRAY;
 static BOOL g_btnHover = FALSE;
 static void SetDot(HWND dot, COLORREF *store, COLORREF c) {
     if (*store == c) return;
@@ -1633,19 +1658,42 @@ static DWORD WINAPI PollThread(LPVOID) {
     }
     return 0;
 }
-static COLORREF BuildLatestClientStatus(wchar_t* out, std::size_t cap) {
+static COLORREF BuildClientStatus(wchar_t* out, std::size_t cap, bool& requiresAdmin) {
+    DWORD livePids[MAX_PROC];
+    ULONGLONG liveStarts[MAX_PROC];
+    const int liveCount = FindProcesses(IsWowName, livePids, MAX_PROC, liveStarts);
+    std::array<PinRecord, MAX_PROC> live{};
+    std::array<std::pair<DWORD, ULONGLONG>, MAX_PROC> identities{};
+    std::size_t count = 0;
     PinRecord client{};
     std::optional<LocaleTarget> locale;
     {
         const std::lock_guard patchLock(g_patchCS);
         const std::lock_guard pinLock(g_pinCS);
-        const auto records = std::span(g_pinPids).first(g_pinN);
-        const auto latest = std::ranges::max_element(records, {}, &PinRecord::start);
-        if (latest == records.end()) {
-            wcscpy(out, L"游戏运行中");
+        for (const auto& pin : std::span(g_pinPids).first(g_pinN)) {
+            for (int i = 0; i < liveCount; ++i) {
+                if (pin.pid != livePids[i] || pin.start != liveStarts[i]) continue;
+                requiresAdmin |= pin.report.state == AntiState::access_failed && pin.report.error == ERROR_ACCESS_DENIED;
+                live[count++] = pin;
+                break;
+            }
+        }
+        const auto clients = std::span(live).first(count);
+        std::ranges::sort(clients, std::greater<>{}, [](const auto& pin) { return std::pair{pin.start, pin.pid}; });
+        for (std::size_t i = 0; i < count; ++i) identities[i] = {live[i].pid, live[i].start};
+
+        static decltype(identities) previous{};
+        static ULONGLONG cycleStart = 0;
+        const auto now = GetTickCount64();
+        if (previous != identities) {
+            previous = identities;
+            cycleStart = now;
+        }
+        if (count == 0) {
+            wcscpy(out, liveCount != 0 ? L"游戏运行中" : L"等待游戏启动…");
             return COL_GRAY;
         }
-        client = *latest;
+        client = live[((now - cycleStart) / 5000) % count];
         const auto targets = std::span(g_targets).first(g_targetCount);
         const auto target = std::ranges::find_if(targets, [&](const auto& item) {
             return item.pid == client.pid && item.startTime == client.start;
@@ -1656,11 +1704,15 @@ static COLORREF BuildLatestClientStatus(wchar_t* out, std::size_t cap) {
     wchar_t ui[64]{};
     const wchar_t* anti = L"";
     bool verified = false, issue = false;
+    bool pending = client.running;
     if (locale) {
         const wchar_t* status = L"";
-        switch (locale->lastResult) {
+        const bool probing = !locale->probeFinished && !locale->parsedDone &&
+                             AgeMs(client.start) >= PATCH_ACTIVE_MS;
+        const auto result = probing ? LocaleResult::pending : locale->lastResult;
+        switch (result) {
         case LocaleResult::applied:
-            swprintf(ui, std::size(ui), L" · 界面√ %d.0", locale->target.value_or(11) + 1);
+            swprintf(ui, std::size(ui), L" · 界面√ %d.0", locale->target + 1);
             verified = true;
             break;
         case LocaleResult::write_error: status = L"界面写入失败"; break;
@@ -1669,11 +1721,13 @@ static COLORREF BuildLatestClientStatus(wchar_t* out, std::size_t cap) {
         case LocaleResult::unreadable: status = L"界面候选无法复核"; break;
         case LocaleResult::ambiguous: status = L"界面匹配有歧义"; break;
         default:
-            if (AgeMs(client.start) >= PATCH_ACTIVE_MS) status = L"界面窗口已过";
+            status = L"界面检测中…";
+            pending = true;
             break;
         }
         if (*status) {
-            issue = true;
+            issue = result != LocaleResult::pending && result != LocaleResult::no_match &&
+                    result != LocaleResult::stopped;
             swprintf(ui, std::size(ui), L" · %ls", status);
         }
     }
@@ -1682,7 +1736,6 @@ static COLORREF BuildLatestClientStatus(wchar_t* out, std::size_t cap) {
         switch (report.state) {
         case AntiState::non_cn: anti = L" · 非国服"; break;
         case AntiState::unsupported: anti = L" · 反和谐未适配"; issue = true; break;
-        case AntiState::expired: anti = L" · 反和谐窗口已过"; issue = true; break;
         case AntiState::access_failed:
             anti = report.error == ERROR_ACCESS_DENIED ?
                 L" · 反和谐无法访问（需管理员）" : L" · 反和谐无法访问";
@@ -1702,39 +1755,27 @@ static COLORREF BuildLatestClientStatus(wchar_t* out, std::size_t cap) {
         }
     }
     const auto* meta = MetaForKind(client.kind);
-    swprintf(out, cap, L"%ls%ls%ls", meta ? meta->label : L"游戏运行中", ui, anti);
-    return issue ? COL_ORANGE : verified ? COL_GREEN : COL_GRAY;
+    const auto label = meta ? meta->label : L"客户端";
+    if (count > 1) swprintf(out, cap, L"%ls (PID %lu)%ls%ls", label, client.pid, ui, anti);
+    else swprintf(out, cap, L"%ls%ls%ls", label, ui, anti);
+    return issue ? COL_ORANGE : verified && !pending ? COL_GREEN : COL_GRAY;
 }
 
 static void UpdateUI(void) {
     if (!g_hwnd) return;
-    // 进程快照 + WTF 读取每 5 秒一次即可，窗口刷新由 1 秒 timer 驱动
-    static ULONGLONG lastProbe = 0;
-    static BOOL bnetCached = FALSE;
-    ULONGLONG probeNow = GetTickCount64();
-    if (probeNow - lastProbe >= 5000) {
-        lastProbe = probeNow;
-        bnetCached = BattleNetRunning();
-    }
-    BOOL bnet = bnetCached;
-    SetTextIfChanged(g_lblBnet, bnet ? L"战网：运行中" : L"战网：未运行");
-    SetDot(g_dotBnet, &g_bnetColor, bnet ? COL_GREEN : COL_GRAY);
+    wchar_t status[256]{};
+    bool requiresAdmin = false;
+    const auto color = BuildClientStatus(status, std::size(status), requiresAdmin);
+    SetTextIfChanged(g_lblStatus, status);
+    SetDot(g_dotStatus, &g_statusColor, color);
+
     POINT mouse{};
     RECT window{};
     const bool hovering = IsWindowVisible(g_hwnd) && GetCursorPos(&mouse) &&
                           GetWindowRect(g_hwnd, &window) && PtInRect(&window, mouse);
-    const bool notice = g_notice && probeNow < g_noticeUntil;
-    g_hintColor = notice ? COL_ORANGE : COL_MUTED;
-    SetTextIfChanged(g_lblHint, notice ? g_notice : hovering ? L"如有问题请右击此处反馈" : L"");
-    if (g_gameRunning) {
-        wchar_t status[256];
-        const auto color = BuildLatestClientStatus(status, std::size(status));
-        SetTextIfChanged(g_lblStatus, status);
-        SetDot(g_dotStatus, &g_statusColor, color);
-    } else {
-        SetTextIfChanged(g_lblStatus, L"等待游戏启动…");
-        SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
-    }
+    g_hintColor = requiresAdmin ? COL_ORANGE : COL_MUTED;
+    SetTextIfChanged(g_lblHint, requiresAdmin ? L"请以管理员身份重新运行补丁器" :
+                     hovering ? L"如有问题请右击此处反馈" : L"");
 }
 
 static void OpenLogWindow(void);
@@ -1954,16 +1995,25 @@ static void Subclass(HWND ctl) {
     SetPropW(ctl, L"OLDPROC", (HANDLE)old);
 }
 
+static constexpr const wchar_t* expansionNames[] = {
+    L"经典旧世", L"燃烧的远征", L"巫妖王之怒", L"大地的裂变",
+    L"熊猫人之谜", L"德拉诺之王", L"军团再临", L"争霸艾泽拉斯",
+    L"暗影国度", L"巨龙时代", L"地心之战", L"至暗之夜",
+};
+
 static void UpdateChaosLabel(void) {
-    if (!ChaosChecked() || g_chaosFixed < 1 || g_chaosFixed > 12) {
-        SetWindowTextW(g_chkChaos, L"混乱模式");
-    } else {
-        wchar_t label[16];
-        swprintf(label, 16, L"%d.0", g_chaosFixed.load());
+    const int fixed = ChaosChecked() ? g_chaosFixed.load() : 0;
+    if (fixed >= 1 && fixed <= static_cast<int>(std::size(expansionNames))) {
+        wchar_t label[40]{};
+        swprintf(label, std::size(label), L"%ls（%d.0）", expansionNames[fixed - 1], fixed);
         SetWindowTextW(g_chkChaos, label);
+    } else {
+        SetWindowTextW(g_chkChaos, L"混乱模式");
     }
+    if (g_chaosTip) SendMessageW(g_chaosTip, TTM_POP, 0, 0);
     InvalidateRect(g_chkChaos, nullptr, FALSE);
 }
+
 static void ApplyChaosSelection(int id) {
     if (id == IDM_CHAOS_RANDOM) {
         g_chaosFixed = 0;
@@ -1984,8 +2034,8 @@ static void ShowChaosMenu(HWND h) {
     AppendMenuW(menu, flags, IDM_CHAOS_RANDOM, L"混乱模式");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     for (int n = 1; n <= 12; n++) {
-        wchar_t label[16];
-        swprintf(label, 16, L"%d.0", n);
+        wchar_t label[40]{};
+        swprintf(label, std::size(label), L"%ls（%d.0）", expansionNames[n - 1], n);
         UINT f = MF_STRING | (g_chaosFixed == n ? MF_CHECKED : 0);
         AppendMenuW(menu, f, IDM_CHAOS_RANDOM + n, label);
     }
@@ -2011,33 +2061,73 @@ static BOOL FindBattleNetPath(wchar_t *out, int cap) {
     }
     return FALSE;
 }
-static void ShowLauncherError(const wchar_t* text) {
-    g_notice = text;
-    g_noticeUntil = GetTickCount64() + 15000;
-    LogMsg(L"%ls", text);
-    UpdateUI();
-}
-
 static void OpenBattleNet(void) {
-    wchar_t bn[1024];
-    if (!FindBattleNetPath(bn, 1024)) {
-        ShowLauncherError(L"找不到战网，请确认已安装 Battle.net。");
+    wchar_t path[1024]{};
+    const auto launch = [](const wchar_t* target) {
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(g_hwnd, L"open", target, nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+    };
+    if (FindBattleNetPath(path, std::size(path)) && launch(path)) {
+        LogMsg(L"已打开战网");
         return;
     }
-    if ((INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32)
-        LogMsg(L"已打开战网");
-    else
-        ShowLauncherError(L"打开战网失败");
+    HKEY command = nullptr;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"battlenet\\shell\\open\\command", 0, KEY_READ, &command) == ERROR_SUCCESS) {
+        const RegistryKey protocol(command);
+        if (launch(L"battlenet://")) {
+            LogMsg(L"已通过 battlenet:// 打开战网");
+            return;
+        }
+    }
+    LogMsg(L"未找到战网，请从开始菜单手动启动");
 }
 
-static void PaintCapsule(HDC dc, RECT rect, COLORREF color) {
+static void PaintCapsule(HDC dc, RECT rect, COLORREF color, COLORREF background) {
     const GdiObject<HBRUSH> brush(CreateSolidBrush(color));
-    const auto oldBrush = SelectObject(dc, brush.get());
-    const auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    const auto radius = std::min(rect.right - rect.left, rect.bottom - rect.top);
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    const auto fill = [&](HDC target, RECT bounds) {
+        const auto oldBrush = SelectObject(target, brush.get());
+        const auto oldPen = SelectObject(target, GetStockObject(NULL_PEN));
+        const auto radius = std::min(bounds.right - bounds.left, bounds.bottom - bounds.top);
+        RoundRect(target, bounds.left, bounds.top, bounds.right, bounds.bottom, radius, radius);
+        SelectObject(target, oldPen);
+        SelectObject(target, oldBrush);
+    };
+    constexpr int scale = 4;
+    const auto width = rect.right - rect.left;
+    const auto height = rect.bottom - rect.top;
+    const HDC buffer = CreateCompatibleDC(dc);
+    const GdiObject<HBITMAP> bitmap(buffer ? CreateCompatibleBitmap(dc, width * scale, height * scale) : nullptr);
+    if (bitmap) {
+        const auto previous = SelectObject(buffer, bitmap.get());
+        RECT source{0, 0, width * scale, height * scale};
+        const GdiObject<HBRUSH> backdrop(CreateSolidBrush(background));
+        FillRect(buffer, &source, backdrop.get());
+        fill(buffer, source);
+        const int mode = SetStretchBltMode(dc, HALFTONE);
+        POINT origin{};
+        SetBrushOrgEx(dc, 0, 0, &origin);
+        StretchBlt(dc, rect.left, rect.top, width, height, buffer, 0, 0, source.right, source.bottom, SRCCOPY);
+        SetBrushOrgEx(dc, origin.x, origin.y, nullptr);
+        SetStretchBltMode(dc, mode);
+        SelectObject(buffer, previous);
+    } else {
+        const GdiObject<HBRUSH> backdrop(CreateSolidBrush(background));
+        FillRect(dc, &rect, backdrop.get());
+        fill(dc, rect);
+    }
+    if (buffer) DeleteDC(buffer);
+}
+
+static void PaintChaosIcon(HDC dc, LONG x, LONG y, COLORREF color) {
+    const GdiObject<HPEN> pen(CreatePen(PS_SOLID, 2, color));
+    const auto oldPen = SelectObject(dc, pen.get());
+    const POINT upper[] = {{x, y + 3}, {x + 6, y + 3}, {x + 13, y + 13}, {x + 19, y + 13}};
+    const POINT lower[] = {{x, y + 13}, {x + 6, y + 13}, {x + 13, y + 3}, {x + 19, y + 3}};
+    const POINT headTop[] = {{x + 16, y}, {x + 19, y + 3}, {x + 16, y + 6}};
+    const POINT headBottom[] = {{x + 16, y + 10}, {x + 19, y + 13}, {x + 16, y + 16}};
+    for (const auto points : {std::span<const POINT>(upper), std::span<const POINT>(lower),
+                              std::span<const POINT>(headTop), std::span<const POINT>(headBottom)})
+        Polyline(dc, points.data(), static_cast<int>(points.size()));
     SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
 }
 
 static void PaintLauncherButton(const DRAWITEMSTRUCT& draw) {
@@ -2070,7 +2160,7 @@ static void PaintLauncherButton(const DRAWITEMSTRUCT& draw) {
                                RGB(30 + glow / 8, 128 + glow / 13, 230 + glow / 45);
         const auto x = bounds.left + 10 + g_slidePos;
         const auto y = bounds.top + (height - 30) / 2;
-        PaintCapsule(dc, {x, y, x + 16, y + 30}, color);
+        PaintCapsule(dc, {x, y, x + 16, y + 30}, color, background);
     }
     SelectObject(dc, oldFont);
     if (buffered) {
@@ -2096,68 +2186,63 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int W = cr.right;
 
 
-        CreateWindowExW(0, L"STATIC", L"通过战网或点击下面按钮启动游戏",
+        CreateWindowExW(0, L"STATIC", L"游戏请从战网启动",
             WS_CHILD | WS_VISIBLE | SS_CENTER, 0, 21, W, 30, hwnd, (HMENU)IDC_TOP_LBL, NULL, NULL);
         HWND topLbl = GetDlgItem(hwnd, IDC_TOP_LBL);
         SendMessageW(topLbl, WM_SETFONT, (WPARAM)g_fontSmall.get(), TRUE);
 
 
-        g_dotBnet = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-            30, 75, 18, 18, hwnd, (HMENU)IDC_BNET_DOT, NULL, NULL);
-        g_lblBnet = CreateWindowExW(0, L"STATIC", L"战网：检测中…", WS_CHILD | WS_VISIBLE,
-            60, 69, 300, 30, hwnd, (HMENU)IDC_BNET_LBL, NULL, NULL);
-        SendMessageW(g_lblBnet, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
-
-
         int bx = (W - 600) / 2;
         if (bx < 10) bx = 10;
         g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  打开战网",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 76, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle.get(), TRUE);
         SetClassLongPtrW(g_btnStart, GCLP_HCURSOR, (LONG_PTR)LoadCursorW(NULL, IDC_HAND));
 
 
         g_dotStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-            30, 207, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
+            bx, 169, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
         g_lblStatus = CreateWindowExW(0, L"STATIC", L"等待游戏启动…", WS_CHILD | WS_VISIBLE,
-            60, 201, 600, 30, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
+            bx + 30, 163, 570, 30, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
 
 
-        {
-            HDC hdc = GetDC(g_btnStart);
-            HFONT old = (HFONT)SelectObject(hdc, g_fontUI.get());
-            SIZE sz;
-            wchar_t chkText[] = L"混乱模式";
-            GetTextExtentPoint32W(hdc, chkText, 4, &sz);
-            SelectObject(hdc, old);
-            ReleaseDC(g_btnStart, hdc);
-            int cw = sz.cx + 46;
-            g_chkChaos = CreateWindowExW(0, L"BUTTON", L"混乱模式",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                bx + 600 - cw, 292, cw, 33, hwnd, (HMENU)IDC_CHAOS, NULL, NULL);
-        }
-
+        constexpr int chaosWidth = 300;
+        g_chkChaos = CreateWindowExW(0, L"BUTTON", L"混乱模式",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            bx + 600 - chaosWidth, 213, chaosWidth, 33, hwnd, (HMENU)IDC_CHAOS, nullptr, nullptr);
         SendMessageW(g_chkChaos, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
         Subclass(g_chkChaos);
+        g_chaosTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, nullptr, nullptr);
+        if (g_chaosTip) {
+            TOOLINFOW tool{};
+            tool.cbSize = sizeof(tool);
+            tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            tool.hwnd = hwnd;
+            tool.uId = reinterpret_cast<UINT_PTR>(g_chkChaos);
+            tool.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(g_chaosTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+            SendMessageW(g_chaosTip, TTM_SETMAXTIPWIDTH, 0, 320);
+        }
         Subclass(g_btnStart);
 
 
         g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOTIFY,
-            30, 296, W - 184 - 40, 26, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
+            bx, 256, 600, 26, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
         Subclass(g_lblHint);
 
         g_autoExit = LoadAutoExit();
         const HWND autoExit = CreateWindowExW(0, L"BUTTON", L"处理完成后自动退出",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            30, 340, 320, 36, hwnd, (HMENU)IDC_AUTO_EXIT, nullptr, nullptr);
+            bx, 301, 320, 36, hwnd, (HMENU)IDC_AUTO_EXIT, nullptr, nullptr);
         SendMessageW(autoExit, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
         SendMessageW(autoExit, BM_SETCHECK, g_autoExit ? BST_CHECKED : BST_UNCHECKED, 0);
 
         const HWND exitButton = CreateWindowExW(0, L"BUTTON", L"彻底退出",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            bx + 600 - 120, 340, 120, 36, hwnd, (HMENU)IDC_EXIT_BTN, nullptr, nullptr);
+            bx + 600 - 120, 301, 120, 36, hwnd, (HMENU)IDC_EXIT_BTN, nullptr, nullptr);
         SendMessageW(exitButton, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
 
         memset(&g_nid, 0, sizeof(g_nid));
@@ -2214,35 +2299,34 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FillRect(di->hDC, &r, g_brBG.get());
             const bool on = ChaosChecked();
             const auto top = (r.bottom + r.top - 18) / 2;
-            PaintCapsule(di->hDC, {r.left, top, r.left + 34, top + 18}, on ? COL_ACCENT : COL_GRAY);
+            const auto track = on ? COL_ACCENT : COL_GRAY;
+            PaintCapsule(di->hDC, {r.left, top, r.left + 34, top + 18}, track, COL_BG);
             const auto thumb = r.left + (on ? 18 : 2);
-            PaintCapsule(di->hDC, {thumb, top + 2, thumb + 14, top + 16}, COL_TEXT);
-            r.left += 42;
+            PaintCapsule(di->hDC, {thumb, top + 2, thumb + 14, top + 16}, COL_TEXT, track);
+            PaintChaosIcon(di->hDC, r.left + 44, top + 1, on && g_chaosFixed > 0 ? COL_GOLD : COL_TEXT);
+            r.left += 73;
             SetBkMode(di->hDC, TRANSPARENT);
             SetTextColor(di->hDC, COL_TEXT);
-            wchar_t text[16]{};
+            wchar_t text[40]{};
             GetWindowTextW(di->hwndItem, text, static_cast<int>(std::size(text)));
             DrawTextW(di->hDC, text, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             if (di->itemState & ODS_FOCUS) DrawFocusRect(di->hDC, &di->rcItem);
             return TRUE;
         }
-        if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_BNET_DOT || di->CtlID == IDC_STATUS_DOT)) {
-            HDC hdc = di->hDC;
-            RECT r = di->rcItem;
-            COLORREF c = (di->CtlID == IDC_BNET_DOT) ? g_bnetColor : g_statusColor;
-            HBRUSH bg = CreateSolidBrush(COL_BG);
-            FillRect(hdc, &r, bg);
-            DeleteObject(bg);
-            HBRUSH br = CreateSolidBrush(c);
-            HPEN pen = CreatePen(PS_NULL, 0, 0);
-            HGDIOBJ ob = SelectObject(hdc, br);
-            HGDIOBJ op = SelectObject(hdc, pen);
-            Ellipse(hdc, r.left, r.top, r.right, r.bottom);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(br);
-            DeleteObject(pen);
+        if (di->CtlType == ODT_STATIC && di->CtlID == IDC_STATUS_DOT) {
+            PaintCapsule(di->hDC, di->rcItem, g_statusColor, COL_BG);
             return TRUE;
+        }
+        break;
+    }
+    case WM_NOTIFY: {
+        auto* notice = reinterpret_cast<NMHDR*>(lp);
+        if (notice->hwndFrom == g_chaosTip && notice->code == TTN_GETDISPINFOW) {
+            auto* tip = reinterpret_cast<NMTTDISPINFOW*>(lp);
+            const auto* text = ChaosChecked() && g_chaosFixed == 3 ?
+                L"仅正式服。3.0 界面存在已知问题" : L"仅正式服。右击可选择固定版本";
+            wcscpy(tip->szText, text);
+            return 0;
         }
         break;
     }
@@ -2338,7 +2422,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = 700; mmi->ptMinTrackSize.y = 420;
+        mmi->ptMinTrackSize.x = 700; mmi->ptMinTrackSize.y = 400;
         return 0;
     }
     case WM_TRAYICON:
@@ -2436,6 +2520,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         BOOL (WINAPI *sda)(void*) = (BOOL(WINAPI*)(void*))(void*)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
         if (sda) sda((void*)-4);
     }
+    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
+    InitCommonControlsEx(&controls);
     srand((unsigned)time(NULL) ^ GetCurrentProcessId());
     LoadOffsets();
 
@@ -2456,7 +2542,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher - " APP_AUTH L" " APP_VER,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 720, 440, NULL, NULL, hInst, NULL);
+        CW_USEDEFAULT, CW_USEDEFAULT, 720, 400, NULL, NULL, hInst, NULL);
     if (!hwnd) return 0;
     SetDarkTitle(hwnd);
 
@@ -2468,7 +2554,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         GetClientRect(hwnd, &client);
         const int w = wr.right - wr.left;
         // The footer is laid out in client pixels. Reserve its space after measuring the native frame.
-        const int h = wr.bottom - wr.top + std::max<LONG>(0, 400 - client.bottom);
+        const int h = wr.bottom - wr.top + std::max<LONG>(0, 360 - client.bottom);
         SetWindowPos(hwnd, nullptr, (sw - w) / 2, (sh - h) / 2, w, h, SWP_NOZORDER);
     }
     ShowWindow(hwnd, SW_SHOW);
