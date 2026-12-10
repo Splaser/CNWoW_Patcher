@@ -9,7 +9,7 @@
 - 游戏支持多开。补丁器只运行一个实例，重复启动会唤回已有窗口。
 - 状态栏显示客户端的界面、默认值和 CVar 回读结果。多开时每 5 秒按启动时间轮播，显示 PID。启动窗口结束后仍可只读检测当前状态。访问失败会显示原因，并在启动窗口内按 1 秒间隔重试。游戏若以管理员身份运行，补丁器需要同等权限。
 - 「混乱模式」仅用于正式服。右击可按资料片选择载入界面，悬停可查看适用范围及 3.0 界面的已知问题。
-- 日志位于 `%TEMP%\CN-WoW Patcher\cnwow_pin.log`。鼠标移入窗口后可右击底部提示，打开日志目录或反馈。
+- UTF-8 日志位于 `%LOCALAPPDATA%\CN-WoW Patcher\cnwow_pin.log`。鼠标移入窗口后可右击底部提示，打开日志目录或反馈。
 - 「彻底退出」会结束补丁器。「处理完成后自动退出」默认关闭，启用后须至少一项补丁验证成功，并等当前客户端的处理窗口和后台任务结束。
 - 将「打开战网」按钮里的滑块拖到最右端，本轮验证成功后会启动 20 秒退出倒计时。点击按钮或拖回滑块即可取消。
 - macOS 移植：[vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)。
@@ -22,7 +22,9 @@
 
 ## 偏移配置
 
-`CN-WoW Patcher.ini` 与 exe 同目录。配置用于提示和校验，程序在每个进程启动时独立扫描，自动扫描结果仅用于当前进程。
+默认偏移随 EXE 发布。程序对每个客户端进程独立扫描，完成写入及回读验证后可将更新的偏移保存到 `%LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini`。
+
+需要手动覆盖时，可将 `CN-WoW Patcher.ini` 放在 EXE 同目录。其修改时间须晚于 EXE 和缓存。每次启动时按该规则选择手动配置或缓存，缺失项使用内置默认值。手动配置由用户维护。
 
 | 键 | 用途 |
 |---|---|
@@ -44,7 +46,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-可执行文件、INI 和许可证位于 `build/Release/`。
+可执行文件和许可证位于 `build/Release/`。
 
 ## 许可证
 

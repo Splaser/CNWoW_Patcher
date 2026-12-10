@@ -28,6 +28,7 @@
 #endif
 #include "auto_exit.hpp"
 #include "locale_layout.hpp"
+#include "offset_config.hpp"
 #include "offset_scan.hpp"
 #include "pin_log.hpp"
 #include "pin_timing.hpp"
@@ -57,7 +58,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.31.0"
+#define APP_VER  L"v1.32.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -378,23 +379,17 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
 }
 
 // ---- 反和谐: overrideArchive 默认值锁定 ----
-// Each client has optional, read-only RVA hints in the INI.
-static ClientOffsets g_offRetail  = { 0, 0, 0, 0, 0 };
-static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
-static ClientOffsets g_offClassicEra   = { 0, 0, 0, 0, 0 };  // _classic_era_  永久 60
-static ClientOffsets g_offAnniversary  = { 0, 0, 0, 0, 0 };  // _anniversary_  周年服（TBC）
-static ClientOffsets g_offClassicTitan = { 0, 0, 0, 0, 0 };  // _classic_titan_ 时光服
-static ClientOffsets g_offClassic      = { 0, 0, 0, 0, 0 };  // _classic_      熊猫人怀旧
-static const ClientOffsets *OffForKind(ClientKind k) {
-    switch (k) {
-    case CK_RETAIL: return &g_offRetail;
-    case CK_FOREVER: return &g_offForever;
-    case CK_CLASSIC_ERA: return &g_offClassicEra;
-    case CK_ANNIVERSARY: return &g_offAnniversary;
-    case CK_CLASSIC_TITAN: return &g_offClassicTitan;
-    case CK_CLASSIC: return &g_offClassic;
-    default: return NULL;
-    }
+static constexpr std::array<const wchar_t*, CK_NONE> iniSections{
+    L"retail", L"forever", L"classic_era", L"anniversary", L"classic_titan", L"classic",
+};
+static constexpr wchar_t iniFilename[] = L"CN-WoW Patcher.ini";
+static std::array<ClientOffsets, CK_NONE> g_offsets;
+static std::mutex g_offsetsMutex;
+static std::filesystem::path g_iniCachePath;
+
+static ClientOffsets OffsetHints(ClientKind kind) {
+    const std::lock_guard lock(g_offsetsMutex);
+    return g_offsets[kind];
 }
 
 static BYTE* FindWowModuleBase(HANDLE process, DWORD pid) {
@@ -446,26 +441,39 @@ static void TrimPinLog(const wchar_t* path) {
     }
 }
 
-static bool GetLogDirectory(wchar_t (&path)[MAX_PATH]) {
-    constexpr wchar_t directory[] = L"CN-WoW Patcher";
-    const auto length = GetTempPathW(MAX_PATH, path);
-    if (!length || length + std::size(directory) > MAX_PATH) return false;
-    wcscpy(path + length, directory);
-    return CreateDirectoryW(path, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+static std::filesystem::path PatcherDirectory(const wchar_t* parent) {
+    const auto path = std::filesystem::path(parent) / L"CN-WoW Patcher";
+    if (CreateDirectoryW(path.c_str(), nullptr)) return path;
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
+        ? path : std::filesystem::path{};
+}
+
+static const std::filesystem::path& AppDataDirectory() {
+    static const auto directory = [] {
+        wchar_t path[MAX_PATH]{};
+        const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", path, std::size(path));
+        return length && length < std::size(path) ? PatcherDirectory(path) : std::filesystem::path{};
+    }();
+    return directory;
+}
+
+static std::filesystem::path LogDirectory() {
+    if (!AppDataDirectory().empty()) return AppDataDirectory();
+    wchar_t path[MAX_PATH]{};
+    const auto length = GetTempPathW(std::size(path), path);
+    return length && length < std::size(path) ? PatcherDirectory(path) : std::filesystem::path{};
 }
 
 static void PinLog(const char *fmt, ...) {
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
     static File file([] {
-        wchar_t path[MAX_PATH]{};
-        constexpr wchar_t filename[] = L"\\cnwow_pin.log";
-        if (!GetLogDirectory(path)) return static_cast<FILE*>(nullptr);
-        const auto len = wcslen(path);
-        if (len + std::size(filename) > MAX_PATH) return static_cast<FILE*>(nullptr);
-        wcscpy(path + len, filename);
-        TrimPinLog(path);
-        return _wfopen(path, L"a");
+        const auto directory = LogDirectory();
+        if (directory.empty()) return static_cast<FILE*>(nullptr);
+        const auto path = directory / L"cnwow_pin.log";
+        TrimPinLog(path.c_str());
+        return _wfopen(path.c_str(), L"a");
     }());
     if (!file) return;
     SYSTEMTIME st;
@@ -479,72 +487,117 @@ static void PinLog(const char *fmt, ...) {
     fflush(file.get());
 }
 
-// ---- 偏移配置（exe 同目录 CN-WoW Patcher.ini） ----
-// INI 只提供 RVA 线索，空值和非法值当作未配置。
-// 0 = 明确未配置（placeholder）；RVA 的 1..0xFFFF 视为写错，回退默认。
-static DWORD IniRead(const wchar_t *ini, const wchar_t *section, const wchar_t *key, DWORD def, BOOL objectOffset) {
-    wchar_t buf[64] = L"";
-    GetPrivateProfileStringW(section, key, L"", buf, 64, ini);
-    if (!buf[0]) return def;
-    wchar_t *end = NULL;
-    unsigned long v = wcstoul(buf, &end, 0);
-    while (end && (*end == L' ' || *end == L'\t' || *end == L'\r' || *end == L'\n')) end++;
-    if (!end || *end || v >= 0x80000000UL || (!objectOffset && v != 0 && v < 0x10000UL)) {
-        PinLog("ini ignore %ls/%ls=%ls", section, key, buf);
-        return def;
-    }
-    return (DWORD)v;
-}
-static DWORD IniRva(const wchar_t *ini, const wchar_t *section, const wchar_t *key, DWORD def) {
-    return IniRead(ini, section, key, def, FALSE);
-}
-// svc_value_off 是对象内相对偏移，可以很小（如 0x120），不能套用 RVA 的最小值检查。
-static DWORD IniU32(const wchar_t *ini, const wchar_t *section, const wchar_t *key, DWORD def) {
-    return IniRead(ini, section, key, def, TRUE);
+static std::string Utf8(const wchar_t* value) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) return {};
+    std::string result(size, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, result.data(), size, nullptr, nullptr);
+    result.pop_back();
+    return result;
 }
 
-static void LoadOffsets(void) {
-    wchar_t path[1200];
-    DWORD n = GetModuleFileNameW(NULL, path, 1200);
-    if (!n || n >= std::size(path)) return;
-    wchar_t *slash = wcsrchr(path, L'\\');
-    constexpr wchar_t iniName[] = L"CN-WoW Patcher.ini";
-    if (!slash || slash + 1 - path + std::size(iniName) > std::size(path)) return;
-    wcscpy(slash + 1, iniName);
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
-    wchar_t prefixes[128]{};
-    const auto length = GetPrivateProfileStringW(L"retail", L"expan_pairs", L"", prefixes, std::size(prefixes), path);
-    if (length < std::size(prefixes) - 1) g_localePrefixes = ParseLocalePrefixes(prefixes);
+static std::uint64_t IniFileTime(const std::filesystem::path& path) {
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) ||
+        (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    return (static_cast<std::uint64_t>(attributes.ftLastWriteTime.dwHighDateTime) << 32) |
+        attributes.ftLastWriteTime.dwLowDateTime;
+}
+
+static std::string_view EmbeddedOffsetsIni() {
+    const auto resource = FindResourceW(nullptr, MAKEINTRESOURCEW(1), RT_RCDATA);
+    if (!resource) return {};
+    const auto data = LoadResource(nullptr, resource);
+    if (!data) return {};
+    const auto* bytes = static_cast<const char*>(LockResource(data));
+    return bytes ? std::string_view(bytes, SizeofResource(nullptr, resource)) : std::string_view{};
+}
+
+// A zero is an explicit placeholder. Object fields can be smaller than an RVA.
+static std::optional<std::uint32_t> ParseOffset(const std::wstring& text, bool objectField) {
+    const auto first = text.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos || text[first] == L'-') return std::nullopt;
+    const auto* begin = text.c_str() + first;
+    const int radix = text[first] == L'0' && first + 1 < text.size() &&
+        (text[first + 1] == L'x' || text[first + 1] == L'X') ? 16 : 10;
+    wchar_t* end = nullptr;
+    const auto value = wcstoul(begin, &end, radix);
+    if (end == begin || value >= 0x80000000UL || (!objectField && value != 0 && value < 0x10000UL))
+        return std::nullopt;
+    if (text.find_first_not_of(L" \t\r\n", end - text.c_str()) != std::wstring::npos) return std::nullopt;
+    return static_cast<std::uint32_t>(value);
+}
+
+static void LoadOffsets() {
+    wchar_t modulePath[1200]{};
+    const auto length = GetModuleFileNameW(nullptr, modulePath, std::size(modulePath));
+    const std::filesystem::path module = length && length < std::size(modulePath)
+        ? std::filesystem::path(modulePath) : std::filesystem::path{};
+    const auto user = module.empty() ? std::filesystem::path{} : module.parent_path() / iniFilename;
+    if (!AppDataDirectory().empty()) g_iniCachePath = AppDataDirectory() / iniFilename;
+    const auto source = SelectIniSource(IniFileTime(user), IniFileTime(module), IniFileTime(g_iniCachePath));
+    const auto* file = source == IniSource::file ? &user : source == IniSource::cache ? &g_iniCachePath : nullptr;
+    PinLog("module=%s", Utf8(module.c_str()).c_str());
+    PinLog("ini user=%s", Utf8(user.c_str()).c_str());
+    PinLog("ini cache=%s", Utf8(g_iniCachePath.c_str()).c_str());
+    PinLog("ini source=%s", source == IniSource::file ? "file" : source == IniSource::cache ? "cache" : "embedded");
+
+    const auto ini = EmbeddedOffsetsIni();
+    const auto embeddedValue = [&](const wchar_t* section, const wchar_t* key) {
+        const auto value = EmbeddedIniValue(ini, Utf8(section), Utf8(key));
+        return std::wstring(value.begin(), value.end());
+    };
+    const auto fileValue = [&](const wchar_t* section, const wchar_t* key) -> std::optional<std::wstring> {
+        wchar_t text[128]{};
+        if (!file) return std::nullopt;
+        const auto count = GetPrivateProfileStringW(section, key, L"", text, std::size(text), file->c_str());
+        if (!count) return std::nullopt;
+        return count < std::size(text) - 1 ? std::wstring(text, count) : std::wstring{};
+    };
+    for (std::size_t i = 0; i < iniSections.size(); ++i) {
+        const auto* section = iniSections[i];
+        for (const auto& [key, member] : offsetIniFields) {
+            const bool objectField = member == &ClientOffsets::svc_value_off;
+            const auto value = fileValue(section, key);
+            const auto offset = value ? ParseOffset(*value, objectField) : std::nullopt;
+            if (value && !offset)
+                PinLog("ini ignore %s/%s=%s", Utf8(section).c_str(), Utf8(key).c_str(), Utf8(value->c_str()).c_str());
+            g_offsets[i].*member = offset ? *offset : ParseOffset(embeddedValue(section, key), objectField).value_or(0);
+        }
+    }
+    g_localePrefixes = ParseLocalePrefixes(fileValue(L"retail", L"expan_pairs")
+        .value_or(embeddedValue(L"retail", L"expan_pairs")));
     if (g_localePrefixes)
         PinLog("expan_pairs t2=%02X%02X desc=%02X%02X",
                (*g_localePrefixes)[0][0], (*g_localePrefixes)[0][1],
                (*g_localePrefixes)[1][0], (*g_localePrefixes)[1][1]);
     else
         PinLog("expan_pairs missing/invalid; using byte scan");
-    static const struct { const wchar_t *sec; ClientOffsets *off; } sections[] = {
-        { L"retail",        &g_offRetail },
-        { L"forever",       &g_offForever },
-        { L"classic_era",   &g_offClassicEra },
-        { L"anniversary",   &g_offAnniversary },
-        { L"classic_titan", &g_offClassicTitan },
-        { L"classic",       &g_offClassic },
-    };
-    for (int i = 0; i < (int)(sizeof(sections) / sizeof(sections[0])); i++) {
-        ClientOffsets *o = sections[i].off;
-        o->uncensor_rva  = IniRva(path, sections[i].sec, L"uncensor_rva", 0);
-        o->svc_rva       = IniRva(path, sections[i].sec, L"svc_rva", 0);
-        o->region_rva    = IniRva(path, sections[i].sec, L"region_rva", 0);
-        o->sig_rva       = IniRva(path, sections[i].sec, L"sig_rva", 0);
-        o->svc_value_off = IniU32(path, sections[i].sec, L"svc_value_off", 0);
-    }
+    const auto& retail = g_offsets[CK_RETAIL];
+    const auto& forever = g_offsets[CK_FOREVER];
     PinLog("ini loaded retail(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX) forever(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX)",
-           (unsigned long)g_offRetail.uncensor_rva, (unsigned long)g_offRetail.svc_rva,
-           (unsigned long)g_offRetail.region_rva, (unsigned long)g_offRetail.sig_rva,
-           (unsigned long)g_offForever.uncensor_rva, (unsigned long)g_offForever.svc_rva,
-           (unsigned long)g_offForever.region_rva, (unsigned long)g_offForever.sig_rva);
+           static_cast<unsigned long>(retail.uncensor_rva), static_cast<unsigned long>(retail.svc_rva),
+           static_cast<unsigned long>(retail.region_rva), static_cast<unsigned long>(retail.sig_rva),
+           static_cast<unsigned long>(forever.uncensor_rva), static_cast<unsigned long>(forever.svc_rva),
+           static_cast<unsigned long>(forever.region_rva), static_cast<unsigned long>(forever.sig_rva));
     PinLog("ini clients classic_era=%d anniversary=%d classic_titan=%d classic=%d (1=已配置)",
-           !!g_offClassicEra.sig_rva, !!g_offAnniversary.sig_rva,
-           !!g_offClassicTitan.sig_rva, !!g_offClassic.sig_rva);
+           !!g_offsets[CK_CLASSIC_ERA].sig_rva, !!g_offsets[CK_ANNIVERSARY].sig_rva,
+           !!g_offsets[CK_CLASSIC_TITAN].sig_rva, !!g_offsets[CK_CLASSIC].sig_rva);
+}
+
+static void CacheOffsets(ClientKind kind, const ClientOffsets& offsets) {
+    const std::lock_guard lock(g_offsetsMutex);
+    auto& hints = g_offsets[kind];
+    if (g_iniCachePath.empty() || std::ranges::all_of(offsetIniFields, [&](const auto& field) {
+        return hints.*field.member == offsets.*field.member;
+    })) return;
+    const auto* section = iniSections[kind];
+    if (SaveIniOffsets(g_iniCachePath, section, offsets)) {
+        hints = offsets;
+        PinLog("ini cache updated section=%s", Utf8(section).c_str());
+    } else {
+        PinLog("ini cache update failed section=%s", Utf8(section).c_str());
+    }
 }
 
 // 从客户端自己的 WTF/Config.wtf 里读指定 SET 项的值；找到返回 TRUE
@@ -828,13 +881,15 @@ static const wchar_t* ScanErrorText(ScanError error) {
 
 struct PinJob { DWORD pid; ULONGLONG start; };
 
-static void ReadUncensorStatus(HANDLE reader, DWORD pid, std::uintptr_t base, const ResolvedOffsets& offsets,
-                               UncensorReport& report, const ServiceState* state = nullptr, bool ambiguous = false) {
+static std::optional<ClientOffsets> ReadUncensorStatus(
+    HANDLE reader, DWORD pid, std::uintptr_t base, const ResolvedOffsets& offsets,
+    UncensorReport& report, const ServiceState* state = nullptr, bool ambiguous = false) {
     BYTE value{};
     if (ReadMemory(reader, base + offsets.offsets.uncensor_rva, &value, sizeof(value)))
         report.defaultValue = value == 0 ? Readback::verified : Readback::mismatch;
 
     std::array<std::uint32_t, serviceZero.size()> cvar{};
+    std::optional<ClientOffsets> verified;
     if (!ambiguous) {
         const auto derived = ServiceObject(reader, base, offsets.offsets.svc_rva);
         const auto fallback = ServiceObject(reader, base, offsets.fallback_svc_rva);
@@ -847,13 +902,20 @@ static void ReadUncensorStatus(HANDLE reader, DWORD pid, std::uintptr_t base, co
                 const auto snapshot = std::span(fields).first(length / sizeof(fields[0]));
                 field = FindServiceValueOffset(snapshot, offsets.offsets.svc_value_off).value_or(0);
             }
-            if (object && field && ReadMemory(reader, object + field, cvar.data(), sizeof(cvar)))
+            if (object && field && ReadMemory(reader, object + field, cvar.data(), sizeof(cvar))) {
                 report.cvar = cvar == serviceZero ? Readback::verified : Readback::mismatch;
+                if (report.cvar == Readback::verified && report.defaultValue == Readback::verified) {
+                    verified = offsets.offsets;
+                    verified->svc_rva = derived ? offsets.offsets.svc_rva : offsets.fallback_svc_rva;
+                    verified->svc_value_off = field;
+                }
+            }
         }
     }
     report.state = AntiState::checked;
     PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u", pid,
            static_cast<int>(report.defaultValue), static_cast<int>(report.cvar), cvar[0], cvar[1], cvar[2]);
+    return verified;
 }
 
 static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
@@ -881,8 +943,9 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         for (auto& pin : std::span(g_pinPids).first(g_pinN))
             if (pin.pid == pid && pin.start == created) pin.kind = kind;
     }
-    const auto* fallback = OffForKind(kind);
-    if (!fallback) return false;
+    if (kind == CK_NONE) return false;
+    PinLog("pin exe=%s", Utf8(path).c_str());
+    const auto fallback = OffsetHints(kind);
     const auto initialAge = AgeMs(created);
     const auto now = GetTickCount64();
     const auto end = initialAge < PATCH_ACTIVE_MS ? now + (PATCH_ACTIVE_MS - initialAge) : now;
@@ -929,7 +992,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         do {
             if (!g_thrRunning || GetTickCount64() >= readEnd) return false;
             base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
-            if (base) scanned = ScanOffsets(read, base, *fallback, std::span(fileHeaders).first(headerSize));
+            if (base) scanned = ScanOffsets(read, base, fallback, std::span(fileHeaders).first(headerSize));
             if (scanned) break;
             const auto error = scanned.error();
             const bool starting = error == ScanError::no_match && AgeMs(created) < 1000;
@@ -1063,9 +1126,10 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     if (writerFailed && !finishedWindow && WaitForSingleObject(writer.get(), 0) == WAIT_TIMEOUT)
         return accessFailure("write-default", writerError);
 
-    ReadUncensorStatus(reader.get(), pid, base, *scanned, report, &state, ambiguousService);
-    return finishedWindow && writes && !writerFailed && !ambiguousService &&
-           report.defaultValue == Readback::verified && report.cvar == Readback::verified;
+    const auto verified = ReadUncensorStatus(reader.get(), pid, base, *scanned, report, &state, ambiguousService);
+    if (!finishedWindow || !writes || writerFailed || !verified) return false;
+    CacheOffsets(kind, *verified);
+    return true;
 }
 
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
@@ -1922,8 +1986,8 @@ static void ShowFeedbackMenu(HWND parent) {
         }
         CloseClipboard();
     } else if (command == 3) {
-        wchar_t path[MAX_PATH]{};
-        if (GetLogDirectory(path)) ShellExecuteW(parent, L"open", path, nullptr, nullptr, SW_SHOWNORMAL);
+        const auto path = LogDirectory();
+        if (!path.empty()) ShellExecuteW(parent, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 

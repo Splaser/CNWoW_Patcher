@@ -26,13 +26,12 @@ target_include_directories(offset_scan PUBLIC src)
 target_link_libraries(offset_scan PRIVATE Zydis)
 
 add_executable(patcher WIN32 src/patcher.cpp src/resource.rc)
+set_property(SOURCE src/resource.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CN-WoW Patcher.ini")
 target_include_directories(patcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(patcher PRIVATE UNICODE _UNICODE NOMINMAX)
 target_link_libraries(patcher PRIVATE offset_scan user32 advapi32 shell32 comctl32 gdi32)
 set_target_properties(patcher PROPERTIES OUTPUT_NAME "CN-WoW Patcher")
 add_custom_target(patcher_files ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/CN-WoW Patcher.ini" "$<TARGET_FILE_DIR:patcher>"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE" "$<TARGET_FILE_DIR:patcher>"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

@@ -1,5 +1,6 @@
 #include "auto_exit.hpp"
 #include "locale_layout.hpp"
+#include "offset_config.hpp"
 #include "offset_scan.hpp"
 #include "pin_log.hpp"
 #include "pin_timing.hpp"
@@ -277,6 +278,37 @@ void TestServiceValues() {
           "retargeted a hinted field that still looked like a pointer");
 }
 
+void TestOffsetConfiguration() {
+    Check(SelectIniSource(0, 100, 0) == IniSource::embedded, "missing INIs did not select embedded defaults");
+    Check(SelectIniSource(100, 100, 0) == IniSource::embedded, "a sidecar tied with the EXE was selected");
+    Check(SelectIniSource(101, 100, 101) == IniSource::cache, "a sidecar tied with the cache was selected");
+    Check(SelectIniSource(98, 100, 99) == IniSource::cache, "an existing cache did not overlay the defaults");
+    Check(SelectIniSource(102, 100, 101) == IniSource::file, "the newest sidecar was ignored");
+
+    constexpr std::string_view defaults =
+        "\xEF\xBB\xBF[retail]\r\n"
+        " ; sig_rva = 0x20000\r\n"
+        "\tsig_rva = 0x30000 \r\n"
+        "[forever]\r\n"
+        "sig_rva=0x40000";
+    Check(EmbeddedIniValue(defaults, "retail", "sig_rva") == "0x30000", "embedded INI BOM or spacing failed");
+    Check(EmbeddedIniValue(defaults, "forever", "sig_rva") == "0x40000", "embedded INI lost its final line");
+    Check(EmbeddedIniValue(defaults, "retail", "svc_rva").empty(), "embedded INI returned a missing key");
+
+    wchar_t root[MAX_PATH]{}, filename[MAX_PATH]{};
+    const auto length = GetTempPathW(std::size(root), root);
+    Check(length && length < std::size(root) && GetTempFileNameW(root, L"cfg", 0, filename) &&
+          DeleteFileW(filename), "could not reserve a fresh cache test path");
+    const ClientOffsets retail{0x20000, 0x30000, 0x40000, 0x50000, 0x120};
+    const ClientOffsets forever{0x60000, 0x70000, 0x80000, 0x90000, 0x124};
+    const bool saved = SaveIniOffsets(filename, L"retail", retail) &&
+                       SaveIniOffsets(filename, L"forever", forever);
+    const bool retained = GetPrivateProfileIntW(L"retail", L"svc_rva", 0, filename) == retail.svc_rva &&
+                          GetPrivateProfileIntW(L"forever", L"svc_value_off", 0, filename) == forever.svc_value_off;
+    DeleteFileW(filename);
+    Check(saved && retained, "cache write lost a client section or an offset value");
+}
+
 void TestPinLogRetention() {
     std::string log = "prior diagnostics\r\n";
     std::size_t expected = 0;
@@ -419,6 +451,7 @@ int main() {
     TestChainedRegionComparison();
     TestRewrittenMappedHeaders();
     TestServiceValues();
+    TestOffsetConfiguration();
     TestPinLogRetention();
     TestAutoExit();
     TestWtfConfig();
