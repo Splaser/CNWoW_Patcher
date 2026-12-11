@@ -38,12 +38,10 @@
 
 ## 编译与测试
 
-需要 CMake 3.24+、Git 和支持 C++23 的 Windows x64 工具链。以下命令使用 Visual Studio。发布工作流会在打包前运行同一套测试。
+需要 CMake 3.24+、Git 和支持 C++23 的 Visual Studio C++ 工具链。构建脚本生成 Windows x64 Release 版并运行自测。发布工作流会在打包前运行同一套测试。
 
 ```powershell
-cmake -S . -B build -A x64
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+.\build-release.ps1
 ```
 
 可执行文件和许可证位于 `build/Release/`。
