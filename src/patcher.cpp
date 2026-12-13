@@ -58,7 +58,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.32.0"
+#define APP_VER  L"v1.36.0-cpp"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
