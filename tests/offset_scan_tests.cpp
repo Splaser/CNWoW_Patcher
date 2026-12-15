@@ -66,12 +66,12 @@ struct Fixture {
         at += 4;
     }
 
-    void section(unsigned index, DWORD start, DWORD flags) {
+    void section(unsigned index, DWORD start, DWORD flags, DWORD size = 0x1000) {
         IMAGE_SECTION_HEADER header{};
-        header.Misc.VirtualSize = 0x1000;
+        header.Misc.VirtualSize = size;
         header.VirtualAddress = start;
         header.Characteristics = flags;
-        header.SizeOfRawData = 0x1000;
+        header.SizeOfRawData = size;
         put(0x80 + sizeof(IMAGE_NT_HEADERS64) + sizeof(header) * index, header);
     }
 
@@ -167,6 +167,21 @@ void TestSingleMatch() {
     Check(result && result->offsets.sig_rva == sig && result->offsets.uncensor_rva == target &&
           result->offsets.region_rva == data + 0x10 && result->offsets.svc_rva == target - 0xb8,
           "wrong result for unique registration");
+}
+
+void TestStreamingBoundary() {
+    Fixture fixture;
+    constexpr unsigned chunk = 1024 * 1024;
+    constexpr unsigned newText = 0x5000;
+    constexpr unsigned codeSize = chunk + 0x1000;
+    fixture.bytes.resize(newText + codeSize);
+    fixture.put(0x80 + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + offsetof(IMAGE_OPTIONAL_HEADER64, SizeOfImage),
+                static_cast<DWORD>(fixture.bytes.size()));
+    fixture.section(0, newText, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE, codeSize);
+    const auto sig = fixture.registration(newText + chunk - 15);
+    Check(sig == newText + chunk - 1, "streaming fixture did not split the signature");
+    const auto result = fixture.scan();
+    Check(result && result->offsets.sig_rva == sig, "missed a signature and unwind function across two code chunks");
 }
 
 void TestRejectNoMatch() {
@@ -279,6 +294,14 @@ void TestServiceValues() {
 }
 
 void TestOffsetConfiguration() {
+    Check(ParseClientVersion(L"12.1.7.71423") == ClientVersion{12, 1, 7, 71423}, "valid client version rejected");
+    Check(!ParseClientVersion(L"12.1.7") && !ParseClientVersion(L"12.1.7.2147483648") &&
+          !ParseClientVersion(L"12.1.7.1.0") && !ParseClientVersion(L"12.1.7.bad"),
+          "invalid client version accepted");
+    constexpr std::string_view builds = "Product!STRING:0|Empty!STRING:0|Version!STRING:0\r\n"
+        "wow_classic||5.5.4.71317\r\nwow||12.1.7.71423\r\n";
+    Check(FindBuildInfoVersion(builds, "wow") == ClientVersion{12, 1, 7, 71423} &&
+          !FindBuildInfoVersion(builds, "wowf"), "build info selected the wrong client product");
     Check(SelectIniSource(0, 100, 0) == IniSource::embedded, "missing INIs did not select embedded defaults");
     Check(SelectIniSource(100, 100, 0) == IniSource::embedded, "a sidecar tied with the EXE was selected");
     Check(SelectIniSource(101, 100, 101) == IniSource::cache, "a sidecar tied with the cache was selected");
@@ -301,10 +324,13 @@ void TestOffsetConfiguration() {
           DeleteFileW(filename), "could not reserve a fresh cache test path");
     const ClientOffsets retail{0x20000, 0x30000, 0x40000, 0x50000, 0x120};
     const ClientOffsets forever{0x60000, 0x70000, 0x80000, 0x90000, 0x124};
-    const bool saved = SaveIniOffsets(filename, L"retail", retail) &&
+    const bool saved = SaveIniOffsets(filename, L"retail", retail, ClientVersion{12, 1, 7, 71423}) &&
                        SaveIniOffsets(filename, L"forever", forever);
+    wchar_t version[48]{};
+    GetPrivateProfileStringW(L"retail", L"version", L"", version, std::size(version), filename);
     const bool retained = GetPrivateProfileIntW(L"retail", L"svc_rva", 0, filename) == retail.svc_rva &&
-                          GetPrivateProfileIntW(L"forever", L"svc_value_off", 0, filename) == forever.svc_value_off;
+                          GetPrivateProfileIntW(L"forever", L"svc_value_off", 0, filename) == forever.svc_value_off &&
+                          ParseClientVersion(version) == ClientVersion{12, 1, 7, 71423};
     DeleteFileW(filename);
     Check(saved && retained, "cache write lost a client section or an offset value");
 }
@@ -445,6 +471,7 @@ void TestLocaleDescriptor() {
 
 int main() {
     TestSingleMatch();
+    TestStreamingBoundary();
     TestRejectNoMatch();
     TestFallbackAndAmbiguity();
     TestPeValidation();

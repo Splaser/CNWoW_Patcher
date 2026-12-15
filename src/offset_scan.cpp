@@ -239,8 +239,19 @@ bool WritesRegister(const ZydisDecodedInstruction& instruction,
     });
 }
 
-Rva GetterRegion(const Image& image, const CodeSection& code, const ZydisDecoder& decoder, Rva getter) {
-    auto bytes = code.from(getter);
+Rva GetterRegion(const Image& image, const CodeSection& code, const ZydisDecoder& decoder, Rva getter,
+                 bool& unreadable) {
+    const auto* section = image.sectionAt(code.begin, 1);
+    if (!section || !section->contains(getter, 1)) return 0;
+    std::array<std::uint8_t, ZYDIS_MAX_INSTRUCTION_LENGTH * 2> buffer{};
+    const auto remaining = section->header.Misc.VirtualSize - (getter - section->header.VirtualAddress);
+    const auto size = std::min<std::size_t>(buffer.size(), remaining);
+    auto target = std::span(buffer).first(size);
+    if (!image.readAt(getter, target)) {
+        unreadable = true;
+        return 0;
+    }
+    Bytes bytes = target;
     ZydisDecodedInstruction inst{};
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
     if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes.data(), bytes.size(), &inst, ops)) ||
@@ -272,7 +283,8 @@ bool SetsRegionConstant(const ZydisDecodedInstruction& inst, const ZydisDecodedO
 }
 
 bool RegionConstantAtComparison(const Image& image, const CodeSection& code, const RuntimeFunction& cold,
-                                const ZydisDecoder& decoder, Rva call, Rva compare, ZydisRegister reg) {
+                                const ZydisDecoder& decoder, Rva call, Rva compare, ZydisRegister reg,
+                                bool& unreadable) {
     const auto enclosing = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
     if (!NonvolatileGpr(enclosing)) return false;
 
@@ -282,10 +294,18 @@ bool RegionConstantAtComparison(const Image& image, const CodeSection& code, con
     if (!parent) return false;
     const auto* body = image.functionBeginning(parent->end);
     if (!body || body->end > cold.begin || image.chainedParent(*body) != parent) return false;
+    const auto* section = image.sectionAt(cold.begin, 1);
+    const auto bodySize = body->end - body->begin;
+    if (!section || !section->contains(body->begin, bodySize)) return false;
+    std::vector<std::uint8_t> bodyBytes(bodySize);
+    if (!image.readAt(body->begin, bodyBytes)) {
+        unreadable = true;
+        return false;
+    }
 
     bool isFive = false;
     Rva branchTarget = body->begin;
-    for (auto bytes = code.function(*body); !bytes.empty();) {
+    for (Bytes bytes = bodyBytes; !bytes.empty();) {
         ZydisDecodedInstruction inst{};
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes.data(), bytes.size(), &inst, ops))) return false;
@@ -412,9 +432,12 @@ std::expected<void, ScanError> InspectFunction(
                                  (rip && image.writable(comparedRegion, sizeof(Rva)));
             } else if (eaxCall && Register(ops[0], ZYDIS_REGISTER_EAX) &&
                        ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
-                comparedRegion = GetterRegion(image, section, decoder, *eaxCall);
+                bool unreadable = false;
+                comparedRegion = GetterRegion(image, section, decoder, *eaxCall, unreadable);
                 comparedToFive = comparedRegion &&
-                    RegionConstantAtComparison(image, section, function, decoder, eaxCallSite, ip, ops[1].reg.value);
+                    RegionConstantAtComparison(image, section, function, decoder, eaxCallSite, ip, ops[1].reg.value,
+                                               unreadable);
+                if (unreadable) return std::unexpected(ScanError::unreadable);
             }
         }
         if (category == ZYDIS_CATEGORY_CALL) {
@@ -451,36 +474,55 @@ std::expected<ResolvedOffsets, ScanError> ScanOffsets(
 
     std::optional<Registration> match;
     bool foundCode = false;
+    constexpr Rva chunkSize = 1024 * 1024;
+    constexpr Rva lookahead = static_cast<Rva>(std::size(setPattern) - 1);
+    std::vector<std::uint8_t> chunk;
+    std::vector<std::uint8_t> functionBytes;
     for (const auto& section : image.sections) {
         if (!section.has(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE))
             continue;
         foundCode = true;
         const auto start = section.header.VirtualAddress;
-        if (section.header.Misc.VirtualSize > sectionSizeLimit)
+        const Rva size = section.header.Misc.VirtualSize;
+        if (size > sectionSizeLimit)
             return std::unexpected(ScanError::invalid_image);
-        std::vector<std::uint8_t> bytes(section.header.Misc.VirtualSize);
-        if (!image.readAt(start, bytes)) return std::unexpected(ScanError::unreadable);
-        const CodeSection code{bytes, start};
 
-        // Search for possible SETZ sites first. Decode from the unwind table's function start
-        // so the three bytes inside another instruction cannot be mistaken for a match.
-        for (Bytes remaining{bytes}; !remaining.empty();) {
-            const auto* anchor = static_cast<const std::uint8_t*>(std::memchr(remaining.data(), 0x0F, remaining.size()));
-            if (!anchor) break;
-            remaining = remaining.subspan(anchor - remaining.data());
-            if (!Matches(remaining, setPattern)) {
-                remaining = remaining.subspan(1);
-                continue;
+        Rva inspectedEnd = start;
+        for (Rva offset = 0; offset < size; offset += chunkSize) {
+            const auto length = std::min(chunkSize, size - offset);
+            chunk.resize(std::min(length + lookahead, size - offset));
+            const auto begin = start + offset;
+            if (!image.readAt(begin, chunk)) return std::unexpected(ScanError::unreadable);
+
+            // Include lookahead for a signature split across two reads. Decode each
+            // candidate function from its unwind entry, once even across chunks.
+            Rva cursor = inspectedEnd > begin ? inspectedEnd - begin : 0;
+            while (cursor < length) {
+                const auto* anchor = static_cast<const std::uint8_t*>(
+                    std::memchr(chunk.data() + cursor, 0x0F, length - cursor));
+                if (!anchor) break;
+                const auto at = static_cast<Rva>(anchor - chunk.data());
+                cursor = at + 1;
+                if (!Matches(Bytes{chunk}.subspan(at), setPattern)) continue;
+                const auto ip = begin + at;
+                auto fn = std::ranges::upper_bound(image.functions, ip, {}, &RuntimeFunction::begin);
+                if (fn == image.functions.begin() || ip >= (--fn)->end ||
+                    !section.contains(fn->begin, fn->end - fn->begin))
+                    continue;
+
+                const CodeSection buffered{chunk, begin};
+                auto body = buffered.function(*fn);
+                if (body.empty()) {
+                    functionBytes.resize(fn->end - fn->begin);
+                    if (!image.readAt(fn->begin, functionBytes)) return std::unexpected(ScanError::unreadable);
+                    body = functionBytes;
+                }
+                const CodeSection code{body, fn->begin};
+                if (auto status = InspectFunction(image, code, *fn, decoder, fallback, match); !status)
+                    return std::unexpected(status.error());
+                inspectedEnd = fn->end;
+                cursor = fn->end - begin;
             }
-            const auto ip = start + static_cast<Rva>(anchor - bytes.data());
-            auto fn = std::ranges::upper_bound(image.functions, ip, {}, &RuntimeFunction::begin);
-            if (fn == image.functions.begin() || ip >= (--fn)->end || !section.contains(fn->begin, fn->end - fn->begin)) {
-                remaining = remaining.subspan(1);
-                continue;
-            }
-            if (auto status = InspectFunction(image, code, *fn, decoder, fallback, match); !status)
-                return std::unexpected(status.error());
-            remaining = Bytes{bytes}.subspan(fn->end - start);
         }
     }
     if (!foundCode) return std::unexpected(ScanError::invalid_image);

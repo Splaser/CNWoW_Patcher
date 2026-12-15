@@ -9,6 +9,7 @@
 #include <windowsx.h>
 #include <tlhelp32.h>
 #include <winreg.h>
+#include <winver.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <io.h>
@@ -44,6 +45,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -58,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.36.0-cpp"
+#define APP_VER  L"v1.37.2"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -81,11 +83,13 @@ static HWND g_btnStart, g_lblStatus, g_dotStatus, g_chkChaos, g_lblHint, g_chaos
 static bool g_autoExit = false;
 static bool g_autoExitCancelled = false;
 static std::optional<LocalePrefixes> g_localePrefixes;
+static std::uint32_t g_localeAnchorRva;
 static bool g_slideDragging = false, g_slideMoved = false, g_slideWaiting = false;
 static int g_slidePos = 0, g_slideDown = 0;
 static ULONGLONG g_slideCloseAt = 0;
 static constexpr UINT_PTR SLIDE_TIMER = 2;
 static constexpr ULONGLONG SLIDE_CLOSE_MS = 20000;
+static constexpr ULONGLONG AUTO_EXIT_DELAY_MS = 120000;
 static GdiObject<HFONT> g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static GdiObject<HBRUSH> g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
@@ -384,12 +388,61 @@ static constexpr std::array<const wchar_t*, CK_NONE> iniSections{
 };
 static constexpr wchar_t iniFilename[] = L"CN-WoW Patcher.ini";
 static std::array<ClientOffsets, CK_NONE> g_offsets;
+static std::array<std::optional<ClientVersion>, CK_NONE> g_clientVersions;
 static std::mutex g_offsetsMutex;
 static std::filesystem::path g_iniCachePath;
 
-static ClientOffsets OffsetHints(ClientKind kind) {
+static ClientOffsets OffsetHints(ClientKind kind, const std::optional<ClientVersion>& actual) {
     const std::lock_guard lock(g_offsetsMutex);
+    if (actual && g_clientVersions[kind] && actual != g_clientVersions[kind]) return {};
     return g_offsets[kind];
+}
+
+static std::optional<ClientVersion> ReadClientVersion(const wchar_t* path, ClientKind kind) {
+    std::optional<ClientVersion> fixedVersion;
+    DWORD ignored{};
+    const auto length = GetFileVersionInfoSizeW(path, &ignored);
+    if (length && length <= 1024 * 1024) {
+        const std::unique_ptr<BYTE[]> data(new (std::nothrow) BYTE[length]);
+        if (data && GetFileVersionInfoW(path, 0, length, data.get())) {
+            struct Translation { WORD language; WORD codePage; };
+            void* value = nullptr;
+            UINT size = 0;
+            if (VerQueryValueW(data.get(), L"\\VarFileInfo\\Translation", &value, &size) && value) {
+                const auto entries = std::span(static_cast<const Translation*>(value), size / sizeof(Translation));
+                for (const auto& entry : entries) {
+                    wchar_t key[64]{};
+                    swprintf(key, std::size(key), L"\\StringFileInfo\\%04x%04x\\FileVersion",
+                             unsigned(entry.language), unsigned(entry.codePage));
+                    if (VerQueryValueW(data.get(), key, &value, &size) && value && size) {
+                        const auto* versionText = static_cast<const wchar_t*>(value);
+                        const auto version = ParseClientVersion(std::wstring_view(versionText, size - 1));
+                        if (version) return version;
+                    }
+                }
+            }
+            if (VerQueryValueW(data.get(), L"\\", &value, &size) && value && size >= sizeof(VS_FIXEDFILEINFO)) {
+                const auto* info = static_cast<const VS_FIXEDFILEINFO*>(value);
+                if (info->dwSignature == 0xFEEF04BD && HIWORD(info->dwFileVersionMS))
+                    fixedVersion = ClientVersion{HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
+                                                 HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS)};
+            }
+        }
+    }
+
+    constexpr std::array<std::string_view, CK_NONE> products{
+        "wow", "wowf", "wow_classic_era", "wow_anniversary", "wow_classic_titan", "wow_classic",
+    };
+    const auto buildInfo = std::filesystem::path(path).parent_path().parent_path() / L".build.info";
+    if (const File file(_wfopen(buildInfo.c_str(), L"rb")); file) {
+        std::array<char, 65536> buffer;
+        const auto size = fread(buffer.data(), 1, buffer.size(), file.get());
+        if (!ferror(file.get()) && size < buffer.size()) {
+            const auto version = FindBuildInfoVersion(std::string_view(buffer.data(), size), products[kind]);
+            if (version) return version;
+        }
+    }
+    return fixedVersion;
 }
 
 static BYTE* FindWowModuleBase(HANDLE process, DWORD pid) {
@@ -535,7 +588,9 @@ static void LoadOffsets() {
         ? std::filesystem::path(modulePath) : std::filesystem::path{};
     const auto user = module.empty() ? std::filesystem::path{} : module.parent_path() / iniFilename;
     if (!AppDataDirectory().empty()) g_iniCachePath = AppDataDirectory() / iniFilename;
-    const auto source = SelectIniSource(IniFileTime(user), IniFileTime(module), IniFileTime(g_iniCachePath));
+    const auto exeTime = IniFileTime(module);
+    const auto cacheTime = IniFileTime(g_iniCachePath);
+    const auto source = SelectIniSource(IniFileTime(user), exeTime, cacheTime);
     const auto* file = source == IniSource::file ? &user : source == IniSource::cache ? &g_iniCachePath : nullptr;
     PinLog("module=%s", Utf8(module.c_str()).c_str());
     PinLog("ini user=%s", Utf8(user.c_str()).c_str());
@@ -556,15 +611,26 @@ static void LoadOffsets() {
     };
     for (std::size_t i = 0; i < iniSections.size(); ++i) {
         const auto* section = iniSections[i];
+        const auto versionText = fileValue(section, L"version");
+        const auto version = versionText ? ParseClientVersion(*versionText) : std::nullopt;
+        const bool useOverrides = (!versionText || version.has_value()) &&
+                                  (source != IniSource::cache || cacheTime >= exeTime || version.has_value());
+        bool usedOverride = false;
         for (const auto& [key, member] : offsetIniFields) {
             const bool objectField = member == &ClientOffsets::svc_value_off;
-            const auto value = fileValue(section, key);
+            const auto value = useOverrides ? fileValue(section, key) : std::nullopt;
             const auto offset = value ? ParseOffset(*value, objectField) : std::nullopt;
             if (value && !offset)
                 PinLog("ini ignore %s/%s=%s", Utf8(section).c_str(), Utf8(key).c_str(), Utf8(value->c_str()).c_str());
-            g_offsets[i].*member = offset ? *offset : ParseOffset(embeddedValue(section, key), objectField).value_or(0);
+            if (offset) usedOverride = true;
+            const auto defaultOffset = ParseOffset(embeddedValue(section, key), objectField)
+                .value_or(objectField ? 0x120 : 0);
+            g_offsets[i].*member = offset.value_or(defaultOffset);
         }
+        g_clientVersions[i] = usedOverride ? version : ParseClientVersion(embeddedValue(section, L"version"));
     }
+    g_localeAnchorRva = ParseOffset(fileValue(L"retail", L"locale_db_rva")
+        .value_or(embeddedValue(L"retail", L"locale_db_rva")), false).value_or(0);
     g_localePrefixes = ParseLocalePrefixes(fileValue(L"retail", L"expan_pairs")
         .value_or(embeddedValue(L"retail", L"expan_pairs")));
     if (g_localePrefixes)
@@ -585,15 +651,16 @@ static void LoadOffsets() {
            !!g_offsets[CK_CLASSIC_TITAN].sig_rva, !!g_offsets[CK_CLASSIC].sig_rva);
 }
 
-static void CacheOffsets(ClientKind kind, const ClientOffsets& offsets) {
+static void CacheOffsets(ClientKind kind, const ClientOffsets& offsets, const std::optional<ClientVersion>& version) {
     const std::lock_guard lock(g_offsetsMutex);
     auto& hints = g_offsets[kind];
-    if (g_iniCachePath.empty() || std::ranges::all_of(offsetIniFields, [&](const auto& field) {
+    if (g_iniCachePath.empty() || (g_clientVersions[kind] == version && std::ranges::all_of(offsetIniFields, [&](const auto& field) {
         return hints.*field.member == offsets.*field.member;
-    })) return;
+    }))) return;
     const auto* section = iniSections[kind];
-    if (SaveIniOffsets(g_iniCachePath, section, offsets)) {
+    if (SaveIniOffsets(g_iniCachePath, section, offsets, version)) {
         hints = offsets;
+        g_clientVersions[kind] = version;
         PinLog("ini cache updated section=%s", Utf8(section).c_str());
     } else {
         PinLog("ini cache update failed section=%s", Utf8(section).c_str());
@@ -945,7 +1012,6 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     }
     if (kind == CK_NONE) return false;
     PinLog("pin exe=%s", Utf8(path).c_str());
-    const auto fallback = OffsetHints(kind);
     const auto initialAge = AgeMs(created);
     const auto now = GetTickCount64();
     const auto end = initialAge < PATCH_ACTIVE_MS ? now + (PATCH_ACTIVE_MS - initialAge) : now;
@@ -965,6 +1031,8 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         if (!needsLocale) return false;
     }
 
+    const auto version = ReadClientVersion(path, kind);
+    const auto fallback = OffsetHints(kind, version);
     std::array<std::uint8_t, 0x12000> fileHeaders;
     std::size_t headerSize = 0;
     if (const File exe(_wfopen(path, L"rb")); exe)
@@ -1128,7 +1196,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
 
     const auto verified = ReadUncensorStatus(reader.get(), pid, base, *scanned, report, &state, ambiguousService);
     if (!finishedWindow || !writes || writerFailed || !verified) return false;
-    CacheOffsets(kind, *verified);
+    CacheOffsets(kind, *verified, version);
     return true;
 }
 
@@ -1250,8 +1318,117 @@ static auto ReadLocaleDescriptor(HANDLE process, std::span<const BYTE> bytes) {
     });
 }
 
+static bool IsLocaleMetadata(HANDLE process, std::uintptr_t base, std::uintptr_t address) {
+    if (!UserPointer(address)) return false;
+    MEMORY_BASIC_INFORMATION page{};
+    if (!VirtualQueryEx(process, reinterpret_cast<const void*>(address), &page, sizeof(page)) ||
+        page.AllocationBase != reinterpret_cast<void*>(base) || page.Type != MEM_IMAGE ||
+        page.State != MEM_COMMIT || page.Protect != PAGE_READONLY)
+        return false;
+    std::array<BYTE, 0x60> metadata{};
+    if (!ReadMemory(process, address, metadata.data(), metadata.size()) ||
+        LocaleField<DWORD>(metadata, 8) != 0xC3BAA || LocaleField<DWORD>(metadata, 0x5c) != 0x3F85ABB7)
+        return false;
+    const auto name = LocaleField<std::uintptr_t>(metadata, 0);
+    char text[sizeof("Locale")]{};
+    return name && ReadMemory(process, name, text, sizeof(text)) && std::memcmp(text, "Locale", sizeof(text)) == 0;
+}
+
+static std::vector<std::uintptr_t> FindLocaleAnchors(HANDLE process, std::uintptr_t base, ULONGLONG deadline) {
+    std::uintptr_t meta{};
+    std::vector<std::uintptr_t> anchors;
+    if (g_localeAnchorRva) {
+        const auto anchor = base + g_localeAnchorRva;
+        MEMORY_BASIC_INFORMATION page{};
+        if (VirtualQueryEx(process, reinterpret_cast<const void*>(anchor), &page, sizeof(page)) &&
+            page.AllocationBase == reinterpret_cast<void*>(base) && page.Type == MEM_IMAGE &&
+            WritableAddress(process, anchor, sizeof(meta)) &&
+            ReadMemory(process, anchor, &meta, sizeof(meta)) && IsLocaleMetadata(process, base, meta)) {
+            anchors.push_back(anchor);
+            return anchors;
+        }
+    }
+
+    // Calibrate a stale or missing hint within the mapped image. If any read
+    // prevents confirming a unique metadata record, the heap scan remains available.
+    constexpr std::size_t chunkSize = 1024 * 1024;
+    std::vector<BYTE> buffer(chunkSize + sizeof(std::uintptr_t));
+    const auto walk = [&](bool writable, auto visit) {
+        for (auto address = base; g_thrRunning && GetTickCount64() < deadline;) {
+            MEMORY_BASIC_INFORMATION page{};
+            if (!VirtualQueryEx(process, reinterpret_cast<const void*>(address), &page, sizeof(page)))
+                return false;
+            if (page.AllocationBase != reinterpret_cast<void*>(base)) return true;
+            const auto begin = reinterpret_cast<std::uintptr_t>(page.BaseAddress);
+            const auto end = begin + page.RegionSize;
+            if (end <= address) return false;
+            const bool eligible = writable ? PrivateWritablePage(page.Protect) : page.Protect == PAGE_READONLY;
+            if (page.State == MEM_COMMIT && page.Type == MEM_IMAGE && eligible) {
+                for (auto cursor = begin; cursor < end; cursor += chunkSize) {
+                    if (!g_thrRunning || GetTickCount64() >= deadline) return false;
+                    const auto block = std::span(buffer).first(std::min<std::size_t>(chunkSize, end - cursor));
+                    if (!ReadMemory(process, cursor, block.data(), block.size()) || !visit(cursor, block)) return false;
+                }
+            }
+            address = end;
+        }
+        return false;
+    };
+    meta = 0;
+    if (!walk(false, [&](auto start, auto bytes) {
+        for (std::size_t off = 0; off < chunkSize && off + 12 <= bytes.size(); off += sizeof(std::uintptr_t)) {
+            if (LocaleField<DWORD>(bytes, off + 8) != 0xC3BAA || !IsLocaleMetadata(process, base, start + off))
+                continue;
+            if (meta) return false;
+            meta = start + off;
+        }
+        return true;
+    }) || !meta) return {};
+    if (!walk(true, [&](auto start, auto bytes) {
+        for (std::size_t off = 0; off < chunkSize && off + sizeof(meta) <= bytes.size(); off += sizeof(meta)) {
+            if (LocaleField<std::uintptr_t>(bytes, off) != meta) continue;
+            if (anchors.size() == 16) return false;
+            anchors.push_back(start + off);
+        }
+        return true;
+    })) return {};
+    return anchors;
+}
+
+static LocalePlan FindAnchoredLocalePlan(HANDLE process, std::span<const std::uintptr_t> roots, ULONGLONG deadline) {
+    LocalePlan plan;
+    std::array<std::uintptr_t, 64> nodes{};
+    if (roots.size() > nodes.size()) return {};
+    std::ranges::copy(roots, nodes.begin());
+    std::size_t count = roots.size();
+    for (std::size_t i = 0; i < count && g_thrRunning && GetTickCount64() < deadline; ++i) {
+        std::array<BYTE, 4096> buffer{};
+        const auto address = nodes[i];
+        const auto bytes = std::span(buffer).first(ReadObjectPrefix(process, address, buffer.data(), buffer.size()));
+        for (std::size_t offset = 0; offset + localeDescriptorSize <= bytes.size(); offset += alignof(DWORD)) {
+            if (bytes[offset + 2] != 0x40 || bytes[offset + 3] != 0x3f) continue;
+            const auto match = ReadLocaleDescriptor(process, bytes.subspan(offset));
+            if (!match || std::ranges::find(plan.parsed, match->first, &LocaleCandidate::entry) != plan.parsed.end())
+                continue;
+            if (plan.parsed.size() == nodes.size()) return {};
+            plan.parsed.push_back({match->first, address + offset, address, bytes.size(), LocaleLayout::descriptor});
+        }
+        if (i >= roots.size()) continue;
+        const auto prefix = bytes.first(std::min<std::size_t>(bytes.size(), 1024));
+        for (std::size_t offset = 0; offset + sizeof(std::uintptr_t) <= prefix.size() && count < nodes.size();
+             offset += sizeof(std::uintptr_t)) {
+            const auto child = LocaleField<std::uintptr_t>(prefix, offset);
+            const auto visited = std::span(nodes).first(count);
+            if (UserPointer(child) && std::ranges::find(visited, child) == visited.end()) nodes[count++] = child;
+        }
+    }
+    return plan;
+}
+
 static std::expected<LocalePlan, LocaleResult> FindLocalePlan(
-    HANDLE process, ULONGLONG deadline, std::span<const std::uintptr_t> centers = {}, std::span<BYTE> focusBuffer = {}) {
+    HANDLE process, ULONGLONG deadline, std::span<const std::uintptr_t> centers = {}, std::span<BYTE> focusBuffer = {},
+    const std::atomic_bool* anchored = nullptr) {
+    const auto active = [&] { return g_thrRunning && (!anchored || !*anchored) && GetTickCount64() < deadline; };
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const auto limit = reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress) + 1;
@@ -1268,7 +1445,7 @@ static std::expected<LocalePlan, LocaleResult> FindLocalePlan(
     std::uintptr_t cursor = 0;
     for (const auto [lo, hi] : windows) {
         for (auto addr = std::max(lo, cursor); addr < hi;) {
-            if (!g_thrRunning || GetTickCount64() >= deadline) return std::unexpected(LocaleResult::stopped);
+            if (!active()) return std::unexpected(LocaleResult::stopped);
             MEMORY_BASIC_INFORMATION page{};
             if (VirtualQueryEx(process, reinterpret_cast<const void*>(addr), &page, sizeof(page)) != sizeof(page))
                 return std::unexpected(LocaleResult::unreadable);
@@ -1310,7 +1487,7 @@ static std::expected<LocalePlan, LocaleResult> FindLocalePlan(
                     storage.resize(localeBufferSize);
                     buffer = storage;
                 }
-                while (g_thrRunning && GetTickCount64() < deadline && !excessiveMatches && !allocationFailed) {
+                while (active() && !excessiveMatches && !allocationFailed) {
                     const auto i = next.fetch_add(1);
                     if (i >= chunks.size()) break;
                     const auto [region, length, begin, end] = chunks[i];
@@ -1358,10 +1535,10 @@ static std::expected<LocalePlan, LocaleResult> FindLocalePlan(
     };
     scan(g_localePrefixes);
     if (g_localePrefixes && plan.parsed.empty() && plan.raw.empty() && !excessiveMatches && !allocationFailed &&
-        g_thrRunning && GetTickCount64() < deadline)
+        active())
         scan(std::nullopt);
     if (excessiveMatches) return std::unexpected(LocaleResult::ambiguous);
-    if (!g_thrRunning || GetTickCount64() >= deadline) return std::unexpected(LocaleResult::stopped);
+    if (!active()) return std::unexpected(LocaleResult::stopped);
     if (allocationFailed || (readFailed && plan.parsed.empty() && plan.raw.empty()))
         return std::unexpected(LocaleResult::unreadable);
     return plan;
@@ -1518,18 +1695,66 @@ static DWORD WINAPI FullScanThread(LPVOID parameter) {
         const WinHandle reader(OpenProcess(readAccess, FALSE, job->pid));
         if (reader && StartTime(reader.get()) == job->start) {
             try {
-                auto plan = FindLocalePlan(reader.get(), deadline);
-                if (!plan) {
-                    result = plan.error();
-                } else if (job->verifyOnly) {
-                    result = VerifyLocalePlan(reader.get(), *job, *plan, deadline);
-                } else {
-                    result = ApplyLocalePlan(*job, *plan, deadline);
-                    if (result != LocaleResult::applied && result != LocaleResult::stopped) {
-                        std::ranges::sort(plan->raw, {}, &LocaleCandidate::entry);
-                        focus.count = std::min(focus.centers.size(), plan->raw.size());
-                        for (std::size_t i = 0; i < focus.count; ++i) focus.centers[i] = plan->raw[i].entry;
+                std::atomic_bool anchored{false};
+                std::mutex apply;
+                const auto scanAnchor = [&] {
+                    try {
+                        const auto base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), job->pid));
+                        if (!base) return;
+                        const auto probeEnd = std::min(deadline, GetTickCount64() + 1000);
+                        // The metadata pointer is populated during DB2 startup.
+                        const auto probeAge = AgeMs(job->start);
+                        if (probeAge < 700 &&
+                            WaitForSingleObject(reader.get(), static_cast<DWORD>(700 - probeAge)) != WAIT_TIMEOUT)
+                            return;
+                        const auto roots = FindLocaleAnchors(reader.get(), base, probeEnd);
+                        if (roots.empty()) return;
+                        while (g_thrRunning && GetTickCount64() < probeEnd) {
+                            const auto plan = FindAnchoredLocalePlan(reader.get(), roots, probeEnd);
+                            if (!plan.parsed.empty()) {
+                                const std::lock_guard lock(apply);
+                                const auto status = job->verifyOnly ? VerifyLocalePlan(reader.get(), *job, plan, deadline) :
+                                                                    ApplyLocalePlan(*job, plan, deadline);
+                                if (status == LocaleResult::applied) {
+                                    anchored = true;
+                                    PinLog("locale anchor verified pid=%lu", job->pid);
+                                    return;
+                                }
+                            }
+                            if (WaitForSingleObject(reader.get(), 25) != WAIT_TIMEOUT) return;
+                        }
+                    } catch (const std::exception&) {
+                        // The regular heap scan remains the fallback.
                     }
+                };
+                std::jthread anchor;
+                try {
+                    anchor = std::jthread(scanAnchor);
+                } catch (const std::system_error&) {
+                    PinLog("locale anchor worker unavailable pid=%lu", job->pid);
+                }
+                auto plan = FindLocalePlan(reader.get(), deadline, {}, {}, &anchored);
+                {
+                    const std::lock_guard lock(apply);
+                    if (anchored) {
+                        result = LocaleResult::applied;
+                    } else if (!plan) {
+                        result = plan.error();
+                    } else if (job->verifyOnly) {
+                        result = VerifyLocalePlan(reader.get(), *job, *plan, deadline);
+                    } else {
+                        result = ApplyLocalePlan(*job, *plan, deadline);
+                        if (result != LocaleResult::applied && result != LocaleResult::stopped) {
+                            std::ranges::sort(plan->raw, {}, &LocaleCandidate::entry);
+                            focus.count = std::min(focus.centers.size(), plan->raw.size());
+                            for (std::size_t i = 0; i < focus.count; ++i) focus.centers[i] = plan->raw[i].entry;
+                        }
+                    }
+                }
+                if (anchor.joinable()) anchor.join();
+                if (anchored) {
+                    result = LocaleResult::applied;
+                    focus.count = 0;
                 }
             } catch (const std::exception&) {
                 result = LocaleResult::unreadable;
@@ -1667,20 +1892,21 @@ static constexpr wchar_t SETTINGS_KEY[] = L"Software\\CNWoWPatcher";
 static constexpr wchar_t AUTO_EXIT_VALUE[] = L"AutoExit";
 
 static bool LoadAutoExit() {
+    if (!g_iniCachePath.empty()) {
+        const auto enabled = GetPrivateProfileIntW(L"settings", L"exit_after_game", 2, g_iniCachePath.c_str());
+        if (enabled <= 1) return enabled == 1;
+    }
     DWORD value = 0, size = sizeof(value);
     return RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, AUTO_EXIT_VALUE, RRF_RT_REG_DWORD,
                        nullptr, &value, &size) == ERROR_SUCCESS && value == 1;
 }
 
 static bool SaveAutoExit(bool enabled) {
-    HKEY rawKey{};
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, nullptr, 0, KEY_SET_VALUE,
-                        nullptr, &rawKey, nullptr) != ERROR_SUCCESS)
-        return false;
-    const RegistryKey key(rawKey);
-    const DWORD value = enabled ? 1u : 0u;
-    return RegSetValueExW(key.get(), AUTO_EXIT_VALUE, 0, REG_DWORD,
-                         reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS;
+    const std::lock_guard lock(g_offsetsMutex);
+    return UpdateIniFile(g_iniCachePath, [&](const wchar_t* temp) {
+        return WritePrivateProfileStringW(L"settings", L"exit_after_game", enabled ? L"1" : L"0", temp) &&
+               WritePrivateProfileStringW(L"settings", L"app_ver", APP_VER, temp);
+    });
 }
 
 static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
@@ -2273,7 +2499,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         constexpr int chaosWidth = 300;
         g_chkChaos = CreateWindowExW(0, L"BUTTON", L"混乱模式",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
             bx + 600 - chaosWidth, 213, chaosWidth, 33, hwnd, (HMENU)IDC_CHAOS, nullptr, nullptr);
         SendMessageW(g_chkChaos, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
         Subclass(g_chkChaos);
@@ -2298,7 +2524,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Subclass(g_lblHint);
 
         g_autoExit = LoadAutoExit();
-        const HWND autoExit = CreateWindowExW(0, L"BUTTON", L"处理完成后自动退出",
+        const HWND autoExit = CreateWindowExW(0, L"BUTTON", L"游戏正常运行 2 分钟后退出",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             bx, 301, 320, 36, hwnd, (HMENU)IDC_AUTO_EXIT, nullptr, nullptr);
         SendMessageW(autoExit, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
@@ -2316,7 +2542,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAYICON;
         g_nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
-        wcscpy(g_nid.szTip, L"CN-WoW Patcher   " APP_VER L"   Author: " APP_AUTH);
+        wcscpy(g_nid.szTip, L"CN-WoW Patcher   " APP_VER L"-cpp   Author: " APP_AUTH);
 
         {
             HICON hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
@@ -2404,8 +2630,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const bool pulsing = now % 10000 < 2000;
             const bool returning = !SlideArmed() && !g_slideDragging && g_slidePos > 0;
             if (returning) g_slidePos -= std::max(1, g_slidePos / 4);
-            if (IsWindowVisible(hwnd) && (returning || pulsing || wasPulsing))
-                InvalidateRect(g_btnStart, nullptr, FALSE);
+            if (IsWindowVisible(hwnd)) {
+                if (returning || pulsing || wasPulsing) InvalidateRect(g_btnStart, nullptr, FALSE);
+                POINT mouse{};
+                RECT window{};
+                const bool hovered = GetCursorPos(&mouse) && GetWindowRect(hwnd, &window) && PtInRect(&window, mouse);
+                if (hovered != (IsWindowVisible(g_chkChaos) != FALSE)) {
+                    if (!hovered && g_chaosTip) SendMessageW(g_chaosTip, TTM_POP, 0, 0);
+                    ShowWindow(g_chkChaos, hovered ? SW_SHOWNA : SW_HIDE);
+                }
+            }
             wasPulsing = pulsing;
             return 0;
         }
@@ -2420,8 +2654,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             swprintf(label, std::size(label), L"%llu 秒后关闭", (g_slideCloseAt - now + 999) / 1000);
             SetTextIfChanged(g_btnStart, label);
         }
-        if ((g_slideCloseAt && now >= g_slideCloseAt) ||
-            (autoExit && ready && !SlideArmed() && !g_slideDragging)) {
+        static ULONGLONG autoExitAt = 0;
+        if (autoExit && ready && !SlideArmed() && !g_slideDragging) {
+            if (!autoExitAt) autoExitAt = now + AUTO_EXIT_DELAY_MS;
+        } else {
+            autoExitAt = 0;
+        }
+        if ((g_slideCloseAt && now >= g_slideCloseAt) || (autoExitAt && now >= autoExitAt)) {
             PinLog("auto exit: patch work completed");
             DestroyWindow(hwnd);
             return 0;
@@ -2604,7 +2843,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc2.lpszClassName = L"CNWoWPatcherLog";
     RegisterClassW(&wc2);
 
-    HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher - " APP_AUTH L" " APP_VER,
+    HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher - " APP_AUTH L" " APP_VER L"-cpp",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 720, 400, NULL, NULL, hInst, NULL);
     if (!hwnd) return 0;

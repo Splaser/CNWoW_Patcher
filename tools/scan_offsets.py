@@ -311,6 +311,10 @@ def write_ini(path, section, values, version, sha):
     keys = {"uncensor_rva": "0x%X", "svc_rva": "0x%X",
             "region_rva": "0x%X", "sig_rva": "0x%X",
             "svc_value_off": "0x%X"}
+    version_parts = version.split(".") if re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,10}){3}", version) else []
+    version_prefix = "" if version_parts and 0 < int(version_parts[0]) and all(
+        int(part) <= 0x7FFFFFFF for part in version_parts
+    ) else "; "
     for line in lines:
         s = line.strip()
         eol = "\r\n" if line.endswith("\r\n") else "\n"
@@ -329,8 +333,8 @@ def write_ini(path, section, values, version, sha):
                 if key == "svc_value_off":
                     seen_svc = True
                 line = f"{m2.group(1)}{key}{m2.group(3)}{keys[key] % values[key]}{eol}"
-            elif re.match(r"^\s*;\s*version\s*=", line):
-                line = f"; version = {version}{eol}"
+            elif re.match(r"^\s*;?\s*version\s*=", line):
+                line = f"{version_prefix}version = {version}{eol}"
             elif re.match(r"^\s*;\s*sha256\s*=", line):
                 line = f"; sha256  = {sha}{eol}"
         out.append(line)

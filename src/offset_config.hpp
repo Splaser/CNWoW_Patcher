@@ -4,13 +4,78 @@
 
 #include <windows.h>
 
+#include <array>
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
 #include <iterator>
+#include <optional>
 #include <string_view>
 
 enum class IniSource { embedded, cache, file };
+
+using ClientVersion = std::array<std::uint32_t, 4>;
+
+inline std::optional<ClientVersion> ParseClientVersion(std::wstring_view text) {
+    const auto first = text.find_first_not_of(L" \t\r\n");
+    if (first == text.npos) return std::nullopt;
+    text = text.substr(first, text.find_last_not_of(L" \t\r\n") - first + 1);
+    ClientVersion version{};
+    for (std::size_t i = 0; i < version.size(); ++i) {
+        const auto delimiter = text.find(L'.');
+        const auto digits = text.substr(0, delimiter);
+        if (digits.empty() || digits.size() > 10 || (delimiter == text.npos) != (i + 1 == version.size()))
+            return std::nullopt;
+        std::uint64_t value = 0;
+        for (const auto digit : digits) {
+            if (digit < L'0' || digit > L'9') return std::nullopt;
+            value = value * 10 + (digit - L'0');
+        }
+        if (value > 0x7FFFFFFF) return std::nullopt;
+        version[i] = static_cast<std::uint32_t>(value);
+        if (delimiter != text.npos) text.remove_prefix(delimiter + 1);
+    }
+    return version.front() ? std::optional(version) : std::nullopt;
+}
+
+inline std::optional<ClientVersion> FindBuildInfoVersion(std::string_view data, std::string_view product) {
+    if (data.starts_with("\xEF\xBB\xBF")) data.remove_prefix(3);
+    const auto nextLine = [&]() {
+        const auto newline = data.find('\n');
+        auto line = data.substr(0, newline);
+        data.remove_prefix(newline == data.npos ? data.size() : newline + 1);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        return line;
+    };
+    const auto visitColumns = [](std::string_view row, auto visit) {
+        for (std::size_t i = 0;; ++i) {
+            const auto end = row.find('|');
+            visit(i, row.substr(0, end));
+            if (end == row.npos) return;
+            row.remove_prefix(end + 1);
+        }
+    };
+    std::size_t versionColumn = data.npos, productColumn = data.npos;
+    visitColumns(nextLine(), [&](std::size_t column, std::string_view value) {
+        const auto type = value.find('!');
+        if (value.substr(0, type) == "Version") versionColumn = column;
+        if (value.substr(0, type) == "Product") productColumn = column;
+    });
+    if (versionColumn == data.npos || productColumn == data.npos) return std::nullopt;
+    while (!data.empty()) {
+        std::string_view name, version;
+        visitColumns(nextLine(), [&](std::size_t column, std::string_view value) {
+            if (column == productColumn) name = value;
+            if (column == versionColumn) version = value;
+        });
+        if (name == product && version.size() <= 48) {
+            wchar_t text[49]{};
+            for (std::size_t i = 0; i < version.size(); ++i) text[i] = static_cast<unsigned char>(version[i]);
+            if (const auto parsed = ParseClientVersion(std::wstring_view(text, version.size()))) return parsed;
+        }
+    }
+    return std::nullopt;
+}
 
 constexpr IniSource SelectIniSource(std::uint64_t user, std::uint64_t exe, std::uint64_t cache) {
     if (user > exe && user > cache) return IniSource::file;
@@ -53,21 +118,34 @@ inline constexpr OffsetIniField offsetIniFields[] = {
     {L"svc_value_off", &ClientOffsets::svc_value_off},
 };
 
-// Publish the complete section only after every key has been written successfully.
-inline bool SaveIniOffsets(const std::filesystem::path& cache, const wchar_t* section, const ClientOffsets& offsets) {
+// Publish the updated INI only after all writes succeed, preserving unrelated keys.
+template<class Update>
+inline bool UpdateIniFile(const std::filesystem::path& cache, Update update) {
     if (cache.empty()) return false;
     const auto directory = cache.parent_path();
     wchar_t temp[MAX_PATH]{};
     if (!GetTempFileNameW(directory.c_str(), L"rva", 0, temp)) return false;
 
     bool ok = CopyFileW(cache.c_str(), temp, FALSE) || GetLastError() == ERROR_FILE_NOT_FOUND;
-    for (const auto& [key, member] : offsetIniFields) {
-        if (!ok) break;
-        wchar_t value[16]{};
-        std::swprintf(value, std::size(value), L"0x%lX", static_cast<unsigned long>(offsets.*member));
-        ok = WritePrivateProfileStringW(section, key, value, temp) != FALSE;
-    }
+    if (ok) ok = update(temp);
     if (ok) ok = MoveFileExW(temp, cache.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     if (!ok) DeleteFileW(temp);
     return ok;
+}
+
+inline bool SaveIniOffsets(const std::filesystem::path& cache, const wchar_t* section, const ClientOffsets& offsets,
+                           const std::optional<ClientVersion>& version = std::nullopt) {
+    return UpdateIniFile(cache, [&](const wchar_t* temp) {
+        for (const auto& [key, member] : offsetIniFields) {
+            wchar_t value[16]{};
+            std::swprintf(value, std::size(value), L"0x%lX", static_cast<unsigned long>(offsets.*member));
+            if (!WritePrivateProfileStringW(section, key, value, temp)) return false;
+        }
+        if (!version) return WritePrivateProfileStringW(section, L"version", nullptr, temp) != FALSE;
+        wchar_t value[48]{};
+        const auto& [major, minor, patch, build] = *version;
+        std::swprintf(value, std::size(value), L"%u.%u.%u.%u", unsigned(major), unsigned(minor),
+                      unsigned(patch), unsigned(build));
+        return WritePrivateProfileStringW(section, L"version", value, temp) != FALSE;
+    });
 }
