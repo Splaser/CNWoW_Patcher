@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.37.5"
+#define APP_VER  L"v1.38.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -93,6 +93,7 @@ static constexpr ULONGLONG AUTO_EXIT_DELAY_MS = 120000;
 static GdiObject<HFONT> g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static GdiObject<HBRUSH> g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
+static bool g_inTray = false;
 static std::atomic<BOOL> g_logOpen{FALSE};
 static std::mutex g_logCS;
 static bool g_logRefreshPending = false;
@@ -345,25 +346,51 @@ static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max
 #endif
 }
 
-static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max, ULONGLONG* startTimes = nullptr) {
+static int FindProcessesSnapshot(BOOL (*match)(const wchar_t*), DWORD *pids, int max, ULONGLONG* startTimes) {
     int fast = FindProcessesFast(match, pids, max, startTimes);
     if (fast >= 0) return fast;
     // 兜底：Toolhelp 快照
     int n = 0;
     const WinHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-    if (snap.get() == INVALID_HANDLE_VALUE) return 0;
+    if (snap.get() == INVALID_HANDLE_VALUE) return -1;
     PROCESSENTRY32W pe;
     pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap.get(), &pe)) {
-        do {
-            if (match(pe.szExeFile) && n < max) {
-                pids[n] = pe.th32ProcessID;
-                if (startTimes) startTimes[n] = GetProcStartTime(pids[n]);
-                ++n;
-            }
-        } while (Process32NextW(snap.get(), &pe));
+    if (!Process32FirstW(snap.get(), &pe)) return -1;
+    do {
+        if (match(pe.szExeFile) && n < max) {
+            pids[n] = pe.th32ProcessID;
+            if (startTimes) startTimes[n] = GetProcStartTime(pids[n]);
+            ++n;
+        }
+    } while (Process32NextW(snap.get(), &pe));
+    return GetLastError() == ERROR_NO_MORE_FILES ? n : -1;
+}
+
+static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max, ULONGLONG* startTimes = nullptr) {
+    return std::max(0, FindProcessesSnapshot(match, pids, max, startTimes));
+}
+
+static bool ReadProcessIds(std::vector<DWORD>& pids) {
+    using EnumProcessesFn = BOOL (WINAPI*)(DWORD*, DWORD, DWORD*);
+    static const auto enumerate = reinterpret_cast<EnumProcessesFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcesses"));
+    if (!enumerate) return false;
+
+    constexpr DWORD maxBufferBytes = 16384 * sizeof(DWORD);
+    pids.resize(pids.capacity() ? pids.capacity() : 1024);
+    while (pids.size() <= maxBufferBytes / sizeof(DWORD)) {
+        const auto capacity = static_cast<DWORD>(pids.size() * sizeof(DWORD));
+        DWORD bytes = 0;
+        if (!enumerate(pids.data(), capacity, &bytes) || !bytes || bytes % sizeof(DWORD)) return false;
+        if (bytes < capacity) {
+            pids.resize(bytes / sizeof(DWORD));
+            std::ranges::sort(pids);
+            return true;
+        }
+        if (capacity == maxBufferBytes || bytes > capacity) return false;
+        pids.resize(pids.size() * 2);
     }
-    return n;
+    return false;
 }
 
 static ULONGLONG StartTime(HANDLE process) {
@@ -748,14 +775,21 @@ static bool UserPointer(std::uintptr_t address) {
 
 static std::size_t ReadObjectPrefix(HANDLE process, std::uintptr_t object, void* buffer, std::size_t length) {
     if (ReadMemory(process, object, buffer, length)) return length;
-    MEMORY_BASIC_INFORMATION page{};
-    if (VirtualQueryEx(process, reinterpret_cast<const void*>(object), &page, sizeof(page)) != sizeof(page) ||
-        page.State != MEM_COMMIT)
-        return 0;
-    const auto end = reinterpret_cast<std::uintptr_t>(page.BaseAddress) + page.RegionSize;
-    if (end <= object || end - object >= length) return 0;
-    length = end - object;
-    return ReadMemory(process, object, buffer, length) ? length : 0;
+    auto* out = static_cast<BYTE*>(buffer);
+    std::size_t read = 0;
+    while (read < length) {
+        const auto address = object + read;
+        MEMORY_BASIC_INFORMATION page{};
+        if (VirtualQueryEx(process, reinterpret_cast<const void*>(address), &page, sizeof(page)) != sizeof(page) ||
+            page.State != MEM_COMMIT || (page.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            break;
+        const auto end = reinterpret_cast<std::uintptr_t>(page.BaseAddress) + page.RegionSize;
+        if (end <= address) break;
+        const auto chunk = std::min(length - read, end - address);
+        if (!ReadMemory(process, address, out + read, chunk)) break;
+        read += chunk;
+    }
+    return read;
 }
 
 static bool ServiceHasName(HANDLE process, std::uintptr_t object) {
@@ -1280,11 +1314,25 @@ static BOOL PinOnce(DWORD pid, ULONGLONG start) {
 
 static DWORD WINAPI UncensorWatchThread(LPVOID) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    std::vector<DWORD> previousPids, currentPids;
+    DWORD pids[MAX_PROC];
+    ULONGLONG starts[MAX_PROC];
+    int count = 0;
+    ULONGLONG lastRefresh = 0;
     while (g_thrRunning) {
         PrunePinPids();
-        DWORD pids[MAX_PROC];
-        ULONGLONG starts[MAX_PROC];
-        const auto count = FindProcesses(IsWowName, pids, MAX_PROC, starts);
+        const auto now = GetTickCount64();
+        const bool haveSnapshot = ReadProcessIds(currentPids);
+        // 即使 PID 列表相同也定期更新，覆盖两次轮询之间发生的 PID 复用。
+        if (!haveSnapshot || currentPids != previousPids || now - lastRefresh >= 1000) {
+            count = FindProcessesSnapshot(IsWowName, pids, MAX_PROC, starts);
+            if (haveSnapshot && count >= 0) {
+                previousPids.swap(currentPids);
+                lastRefresh = now;
+            } else {
+                previousPids.clear();
+            }
+        }
         for (int i = 0; i < count; ++i) PinOnce(pids[i], starts[i]);
         Sleep(100);
     }
@@ -1912,8 +1960,22 @@ static bool SaveAutoExit(bool enabled) {
     });
 }
 
-static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
-static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
+static void TrayShow(void) {
+    if (!g_inTray) g_inTray = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+}
+
+static void TrayHide(void) {
+    if (g_inTray) Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    g_inTray = false;
+}
+
+static void UpdateTrayStatus(const wchar_t* status) {
+    wchar_t tip[std::size(g_nid.szTip)];
+    _snwprintf_s(tip, std::size(tip), _TRUNCATE, L"CN-WoW Patcher " APP_VER L"-cpp - %ls", status);
+    if (wcscmp(g_nid.szTip, tip) == 0) return;
+    wcscpy(g_nid.szTip, tip);
+    if (g_inTray) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
 
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
@@ -2061,6 +2123,7 @@ static void UpdateUI(void) {
     const auto color = BuildClientStatus(status, std::size(status), requiresAdmin);
     SetTextIfChanged(g_lblStatus, status);
     SetDot(g_dotStatus, &g_statusColor, color);
+    UpdateTrayStatus(status);
 
     SetTextIfChanged(g_lblAdminHint, requiresAdmin ? L"请以管理员身份重新运行补丁器" : L"");
 }
@@ -2589,8 +2652,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* notice = reinterpret_cast<NMHDR*>(lp);
         if (notice->hwndFrom == g_chaosTip && notice->code == TTN_GETDISPINFOW) {
             auto* tip = reinterpret_cast<NMTTDISPINFOW*>(lp);
-            const auto* text = ChaosChecked() && g_chaosFixed == 3 ?
-                L"仅正式服。3.0 界面存在已知问题" : L"仅正式服。右击可选择固定版本";
+            const auto* text = !ChaosChecked() ? L"已关闭 · 仅正式服。右击可选择固定版本" :
+                g_chaosFixed == 3 ? L"仅正式服。3.0 界面存在已知问题" : L"仅正式服。右击可选择固定版本";
             wcscpy(tip->szText, text);
             return 0;
         }
