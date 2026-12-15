@@ -67,7 +67,7 @@
 #define IDC_STATUS_DOT 1004
 #define IDC_STATUS_LBL 1005
 #define IDC_CHAOS      1006
-#define IDC_HINT_LBL   1007
+#define IDC_ADMIN_HINT 1007
 #define IDC_TOP_LBL    1008
 #define IDC_AUTO_EXIT  1009
 #define IDC_EXIT_BTN   1010
@@ -79,7 +79,7 @@
 
 static HWND g_hwnd;
 static std::atomic<HWND> g_hwndLog{};
-static HWND g_btnStart, g_lblStatus, g_dotStatus, g_chkChaos, g_lblHint, g_chaosTip;
+static HWND g_btnStart, g_lblStatus, g_dotStatus, g_chkChaos, g_lblAdminHint, g_chaosTip;
 static bool g_autoExit = false;
 static bool g_autoExitCancelled = false;
 static std::optional<LocalePrefixes> g_localePrefixes;
@@ -93,7 +93,6 @@ static constexpr ULONGLONG AUTO_EXIT_DELAY_MS = 120000;
 static GdiObject<HFONT> g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static GdiObject<HBRUSH> g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
-static COLORREF g_hintColor = COL_ORANGE;
 static std::atomic<BOOL> g_logOpen{FALSE};
 static std::mutex g_logCS;
 static bool g_logRefreshPending = false;
@@ -1919,8 +1918,8 @@ static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
     SetBkMode(hdc, TRANSPARENT);
-    if (id == IDC_STATUS_LBL || id == IDC_HINT_LBL || id == IDC_TOP_LBL) {
-        if (id == IDC_HINT_LBL) SetTextColor(hdc, g_hintColor);
+    if (id == IDC_STATUS_LBL || id == IDC_ADMIN_HINT || id == IDC_TOP_LBL) {
+        if (id == IDC_ADMIN_HINT) SetTextColor(hdc, COL_ORANGE);
         else if (id == IDC_TOP_LBL) SetTextColor(hdc, COL_MUTED);
         else SetTextColor(hdc, COL_TEXT);
         return (LRESULT)g_brBG.get();
@@ -2063,13 +2062,7 @@ static void UpdateUI(void) {
     SetTextIfChanged(g_lblStatus, status);
     SetDot(g_dotStatus, &g_statusColor, color);
 
-    POINT mouse{};
-    RECT window{};
-    const bool hovering = IsWindowVisible(g_hwnd) && GetCursorPos(&mouse) &&
-                          GetWindowRect(g_hwnd, &window) && PtInRect(&window, mouse);
-    g_hintColor = requiresAdmin ? COL_ORANGE : COL_MUTED;
-    SetTextIfChanged(g_lblHint, requiresAdmin ? L"请以管理员身份重新运行补丁器" :
-                     hovering ? L"如有问题请右击此处反馈" : L"");
+    SetTextIfChanged(g_lblAdminHint, requiresAdmin ? L"请以管理员身份重新运行补丁器" : L"");
 }
 
 static void OpenLogWindow(void);
@@ -2205,43 +2198,10 @@ static void CancelSlide() {
     InvalidateRect(g_btnStart, nullptr, FALSE);
 }
 
-static void ShowFeedbackMenu(HWND parent) {
-    const auto menu = CreatePopupMenu();
-    if (!menu) return;
-    AppendMenuW(menu, MF_STRING, 1, L"新建 GitHub Issue");
-    AppendMenuW(menu, MF_STRING, 2, L"复制 QQ 群号 339651215");
-    AppendMenuW(menu, MF_STRING, 3, L"打开日志目录");
-    POINT pt{};
-    GetCursorPos(&pt);
-    const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, parent, nullptr);
-    DestroyMenu(menu);
-    if (command == 1) {
-        ShellExecuteW(parent, L"open", L"https://github.com/adavak/CNWoW_Patcher/issues/new", nullptr, nullptr, SW_SHOWNORMAL);
-    } else if (command == 2 && OpenClipboard(parent)) {
-        constexpr wchar_t group[] = L"339651215";
-        if (HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, sizeof(group)); data) {
-            if (auto* memory = GlobalLock(data)) {
-                std::memcpy(memory, group, sizeof(group));
-                GlobalUnlock(data);
-                if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) data = nullptr;
-            }
-            if (data) GlobalFree(data);
-        }
-        CloseClipboard();
-    } else if (command == 3) {
-        const auto path = LogDirectory();
-        if (!path.empty()) ShellExecuteW(parent, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
-}
-
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
     if (h == g_chkChaos && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
         ShowChaosMenu(h);
-        return 0;
-    }
-    if (h == g_lblHint && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
-        ShowFeedbackMenu(g_hwnd);
         return 0;
     }
     if (h == g_btnStart) {
@@ -2535,10 +2495,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Subclass(g_btnStart);
 
 
-        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOTIFY,
-            bx, 256, 600, 26, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
-        SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
-        Subclass(g_lblHint);
+        g_lblAdminHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+            bx, 256, 600, 26, hwnd, (HMENU)IDC_ADMIN_HINT, NULL, NULL);
+        SendMessageW(g_lblAdminHint, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
 
         g_autoExit = LoadAutoExit();
         const HWND autoExit = CreateWindowExW(0, L"BUTTON", L"游戏正常运行 2 分钟后退出",
