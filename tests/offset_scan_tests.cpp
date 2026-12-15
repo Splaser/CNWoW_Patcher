@@ -325,12 +325,13 @@ void TestOffsetConfiguration() {
     const ClientOffsets retail{0x20000, 0x30000, 0x40000, 0x50000, 0x120};
     const ClientOffsets forever{0x60000, 0x70000, 0x80000, 0x90000, 0x124};
     const bool saved = SaveIniOffsets(filename, L"retail", retail, ClientVersion{12, 1, 7, 71423}) &&
-                       SaveIniOffsets(filename, L"forever", forever);
+                       SaveIniOffsets(filename, L"forever", forever) &&
+                       SaveIniOffsets(filename, L"retail", retail, ClientVersion{12, 1, 7, 71450});
     wchar_t version[48]{};
     GetPrivateProfileStringW(L"retail", L"version", L"", version, std::size(version), filename);
     const bool retained = GetPrivateProfileIntW(L"retail", L"svc_rva", 0, filename) == retail.svc_rva &&
                           GetPrivateProfileIntW(L"forever", L"svc_value_off", 0, filename) == forever.svc_value_off &&
-                          ParseClientVersion(version) == ClientVersion{12, 1, 7, 71423};
+                          ParseClientVersion(version) == ClientVersion{12, 1, 7, 71450};
     DeleteFileW(filename);
     Check(saved && retained, "cache write lost a client section or an offset value");
 }

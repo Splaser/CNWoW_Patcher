@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.37.2"
+#define APP_VER  L"v1.37.5"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -96,6 +96,7 @@ static NOTIFYICONDATAW g_nid;
 static COLORREF g_hintColor = COL_ORANGE;
 static std::atomic<BOOL> g_logOpen{FALSE};
 static std::mutex g_logCS;
+static bool g_logRefreshPending = false;
 static wchar_t g_logBuf[64][160];
 static int g_logCount = 0;
 static int g_logHead = 0;
@@ -218,20 +219,23 @@ static void StopWorkers() {
 }
 
 static void LogMsg(const wchar_t *fmt, ...) {
-    wchar_t line[160]{};
+    wchar_t line[std::size(g_logBuf[0])]{};
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const int prefix = swprintf(line, std::size(line), L"[%02u:%02u:%02u] ",
+                                unsigned(st.wHour), unsigned(st.wMinute), unsigned(st.wSecond));
+    if (prefix < 0 || static_cast<std::size_t>(prefix) >= std::size(line) - 1) return;
     va_list ap;
     va_start(ap, fmt);
-    _vsnwprintf(line, 159, fmt, ap);
+    _vsnwprintf(line + prefix, std::size(line) - prefix - 1, fmt, ap);
     va_end(ap);
     const std::lock_guard lock(g_logCS);
-    wchar_t ts[16];
-    SYSTEMTIME st; GetLocalTime(&st);
-    swprintf(ts, 16, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
-    swprintf(g_logBuf[g_logHead], 160, L"%ls%ls", ts, line);
+    std::ranges::copy(line, g_logBuf[g_logHead]);
     g_logHead = (g_logHead + 1) % 64;
     if (g_logCount < 64) g_logCount++;
     else g_logStart = (g_logStart + 1) % 64;
-    if (const auto log = g_hwndLog.load(); g_logOpen && log) PostMessageW(log, WM_APP_LOG, 0, 0);
+    if (const auto log = g_hwndLog.load(); g_logOpen && log && !g_logRefreshPending)
+        g_logRefreshPending = PostMessageW(log, WM_APP_LOG, 0, 0) != FALSE;
 }
 
 static BOOL IsWowName(const wchar_t *n) {
@@ -2110,14 +2114,17 @@ static void HandleKey(const wchar_t *k) {
 
 static HWND g_logEdit;
 static void LoadLogText() {
-    const std::lock_guard lock(g_logCS);
     wchar_t text[64 * 162 + 1]{};
-    auto* line = text;
-    for (int i = 0; i < g_logCount; ++i) {
-        const auto* message = g_logBuf[(g_logStart + i) % 64];
-        line = std::copy_n(message, wcslen(message), line);
-        *line++ = L'\r';
-        *line++ = L'\n';
+    {
+        const std::lock_guard lock(g_logCS);
+        g_logRefreshPending = false;
+        auto* line = text;
+        for (int i = 0; i < g_logCount; ++i) {
+            const auto* message = g_logBuf[(g_logStart + i) % 64];
+            line = std::copy_n(message, wcslen(message), line);
+            *line++ = L'\r';
+            *line++ = L'\n';
+        }
     }
     SetWindowTextW(g_logEdit, text);
 }
@@ -2137,16 +2144,19 @@ static void SetDarkTitle(HWND hwnd) {
 }
 static void OpenLogWindow(void) {
     if (g_logOpen) return;
-    g_logOpen = TRUE;
-    g_hwndLog = CreateWindowExW(0, L"CNWoWPatcherLog", L"CN-WoW Patcher · Log",
+    const HWND log = CreateWindowExW(0, L"CNWoWPatcherLog", L"CN-WoW Patcher · Log",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 675, 525, NULL, NULL, GetModuleHandleW(NULL), NULL);
-    if (!g_hwndLog) { g_logOpen = FALSE; return; }
-    SetDarkTitle(g_hwndLog);
-    RECT cr; GetClientRect(g_hwndLog, &cr);
+    if (!log) return;
+    SetDarkTitle(log);
+    RECT cr; GetClientRect(log, &cr);
     g_logEdit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-        0, 0, cr.right, cr.bottom, g_hwndLog, NULL, GetModuleHandleW(NULL), NULL);
+        0, 0, cr.right, cr.bottom, log, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_logEdit) {
+        DestroyWindow(log);
+        return;
+    }
     SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono.get(), TRUE);
     if (const auto theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         using SetTheme = HRESULT (WINAPI*)(HWND, LPCWSTR, LPCWSTR);
@@ -2156,16 +2166,23 @@ static void OpenLogWindow(void) {
     }
 
     RECT r; GetWindowRect(g_hwnd, &r);
-    SetWindowPos(g_hwndLog, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-    ShowWindow(g_hwndLog, SW_SHOW);
+    SetWindowPos(log, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    ShowWindow(log, SW_SHOW);
 
-    LoadLogText();
+    {
+        const std::lock_guard lock(g_logCS);
+        g_hwndLog = log;
+        g_logOpen = TRUE;
+    }
     LogMsg(L"秘籍生效！Log 模式开启");
 }
 
 static void RefreshLog(void) {
+    if (!g_logEdit) return;
     LoadLogText();
-    SendMessageW(g_logEdit, EM_SETSEL, -1, -1);
+    const auto end = GetWindowTextLengthW(g_logEdit);
+    SendMessageW(g_logEdit, EM_SETSEL, end, end);
+    SendMessageW(g_logEdit, EM_SCROLLCARET, 0, 0);
 }
 
 static void ShowChaosMenu(HWND h);
@@ -2788,13 +2805,14 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MoveWindow(g_logEdit, 0, 0, cr.right, cr.bottom, TRUE);
         }
         return 0;
-    case WM_CLOSE:
+    case WM_DESTROY: {
+        const std::lock_guard lock(g_logCS);
         g_logOpen = FALSE;
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
+        g_logRefreshPending = false;
         g_hwndLog = NULL;
+        g_logEdit = NULL;
         return 0;
+    }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
