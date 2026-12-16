@@ -465,6 +465,43 @@ std::expected<void, ScanError> InspectFunction(
 }
 } // namespace
 
+std::expected<ResolvedOffsets, ScanError> ValidateConfiguredOffsets(
+    const MemoryReader& read, std::uintptr_t base, const ClientOffsets& configured, Bytes fileHeaders) {
+    Image image{{}, {}, read, base, fileHeaders};
+    if (const auto loaded = image.load(); !loaded) return std::unexpected(loaded.error());
+    if (!configured.sig_rva || !configured.svc_rva || configured.uncensor_rva < serviceDelta ||
+        configured.uncensor_rva - serviceDelta != configured.svc_rva ||
+        configured.svc_rva % alignof(std::uintptr_t) || !image.writable(configured.uncensor_rva, 1) ||
+        image.sectionAt(configured.svc_rva, sizeof(std::uintptr_t)) != image.sectionAt(configured.uncensor_rva, 1))
+        return std::unexpected(ScanError::no_match);
+
+    auto fn = std::ranges::upper_bound(image.functions, configured.sig_rva, {}, &RuntimeFunction::begin);
+    if (fn == image.functions.begin() || configured.sig_rva >= (--fn)->end)
+        return std::unexpected(ScanError::no_match);
+    const auto length = fn->end - fn->begin;
+    const auto* section = image.sectionAt(fn->begin, length);
+    if (!section || !section->has(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE))
+        return std::unexpected(ScanError::no_match);
+    if (length > sectionSizeLimit) return std::unexpected(ScanError::invalid_image);
+
+    std::vector<std::uint8_t> body(length);
+    if (!image.readAt(fn->begin, body)) return std::unexpected(ScanError::unreadable);
+    ZydisDecoder decoder{};
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    std::optional<Registration> match;
+    if (const auto status = InspectFunction(image, {body, fn->begin}, *fn, decoder, configured, match); !status)
+        return std::unexpected(status.error());
+    if (!match || match->sig != configured.sig_rva || match->dest != configured.uncensor_rva)
+        return std::unexpected(ScanError::no_match);
+
+    ResolvedOffsets result{configured};
+    if (image.writable(match->region, sizeof(std::uint32_t))) result.offsets.region_rva = match->region;
+    if (!image.writable(result.offsets.region_rva, sizeof(std::uint32_t))) result.offsets.region_rva = 0;
+    if (configured.svc_value_off < serviceValueBegin || configured.svc_value_off > serviceValueEnd ||
+        configured.svc_value_off % alignof(std::uint32_t)) result.offsets.svc_value_off = 0;
+    return result;
+}
+
 std::expected<ResolvedOffsets, ScanError> ScanOffsets(
     const MemoryReader& read, std::uintptr_t base, const ClientOffsets& fallback, Bytes fileHeaders) {
     Image image{{}, {}, read, base, fileHeaders};

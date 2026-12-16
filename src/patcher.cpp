@@ -422,8 +422,9 @@ static std::array<std::optional<ClientVersion>, CK_NONE> g_clientVersions;
 static std::mutex g_offsetsMutex;
 static std::filesystem::path g_iniCachePath;
 
-static ClientOffsets OffsetHints(ClientKind kind, const std::optional<ClientVersion>& actual) {
+static ClientOffsets OffsetHints(ClientKind kind, const std::optional<ClientVersion>& actual, bool& versionMatches) {
     const std::lock_guard lock(g_offsetsMutex);
+    versionMatches = actual && actual == g_clientVersions[kind];
     if (actual && g_clientVersions[kind] && actual != g_clientVersions[kind]) return {};
     return g_offsets[kind];
 }
@@ -1054,7 +1055,10 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     const auto end = initialAge < PATCH_ACTIVE_MS ? now + (PATCH_ACTIVE_MS - initialAge) : now;
     const auto fullEnd = initialAge < fullWriteWindowMs ? now + (fullWriteWindowMs - initialAge) : now;
     const bool verifyOnly = initialAge >= PATCH_ACTIVE_MS;
-    const auto readEnd = verifyOnly ? now + 2500 : end;
+    const bool forever = kind == CK_FOREVER;
+    constexpr ULONGLONG signatureWaitMs = 2500;
+    constexpr ULONGLONG foreverRescanMs = 5000;
+    const auto readEnd = verifyOnly ? now + (forever ? signatureWaitMs + foreverRescanMs : 2500) : end;
 
     wchar_t portal[32]{};
     const bool knownPortal = ReadWtfPortal(path, portal, std::size(portal));
@@ -1069,7 +1073,8 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     }
 
     const auto version = ReadClientVersion(path, kind);
-    const auto fallback = OffsetHints(kind, version);
+    bool versionMatches = false;
+    const auto fallback = OffsetHints(kind, version, versionMatches);
     std::array<std::uint8_t, 0x12000> fileHeaders;
     std::size_t headerSize = 0;
     if (const File exe(_wfopen(path, L"rb")); exe)
@@ -1088,21 +1093,42 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
 
     std::expected<ResolvedOffsets, ScanError> scanned = std::unexpected(ScanError::unreadable);
     std::uintptr_t base = 0;
-    const auto scanEnd = std::min(GetTickCount64() + 2500, readEnd);
+    auto phaseEnd = readEnd;
     const MemoryReader read = [&](auto address, auto bytes) {
-        return g_thrRunning && GetTickCount64() < readEnd &&
+        return g_thrRunning && GetTickCount64() < phaseEnd &&
                ReadMemory(reader.get(), address, bytes.data(), bytes.size());
     };
+    const auto headers = std::span(fileHeaders).first(headerSize);
     try {
-        do {
-            if (!g_thrRunning || GetTickCount64() >= readEnd) return false;
-            base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
-            if (base) scanned = ScanOffsets(read, base, fallback, std::span(fileHeaders).first(headerSize));
-            if (scanned) break;
-            const auto error = scanned.error();
-            const bool starting = error == ScanError::no_match && AgeMs(created) < 1000;
-            if (error != ScanError::unreadable && !starting) break;
-        } while (GetTickCount64() < scanEnd && WaitForSingleObject(reader.get(), 25) == WAIT_TIMEOUT);
+        if (forever && versionMatches && fallback.sig_rva && fallback.uncensor_rva && fallback.svc_rva) {
+            phaseEnd = std::min(GetTickCount64() + signatureWaitMs, readEnd);
+            do {
+                if (!g_thrRunning || GetTickCount64() >= phaseEnd) break;
+                base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
+                if (!base) continue;
+                scanned = ValidateConfiguredOffsets(read, base, fallback, headers);
+                if (scanned || scanned.error() == ScanError::invalid_image || scanned.error() == ScanError::ambiguous)
+                    break;
+            } while (GetTickCount64() < phaseEnd && WaitForSingleObject(reader.get(), 10) == WAIT_TIMEOUT);
+            if (scanned) PinLog("forever configured offsets verified pid=%lu", pid);
+            else PinLog("forever configured offsets rejected pid=%lu status=%d", pid, static_cast<int>(scanned.error()));
+        }
+        if (!scanned) {
+            scanned = std::unexpected(ScanError::unreadable);
+            const auto scanEnd = std::min(GetTickCount64() + (forever ? foreverRescanMs : 2500), readEnd);
+            phaseEnd = forever ? scanEnd : readEnd;
+            if (forever) PinLog("forever full PE scan pid=%lu", pid);
+            do {
+                if (!g_thrRunning) return false;
+                if (GetTickCount64() >= phaseEnd) break;
+                base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
+                if (base) scanned = ScanOffsets(read, base, fallback, headers);
+                if (scanned) break;
+                const auto error = scanned.error();
+                const bool starting = error == ScanError::no_match && (forever || AgeMs(created) < 1000);
+                if (error != ScanError::unreadable && !starting) break;
+            } while (GetTickCount64() < scanEnd && WaitForSingleObject(reader.get(), 25) == WAIT_TIMEOUT);
+        }
     } catch (const std::bad_alloc&) {
         scanned = std::unexpected(ScanError::unreadable);
     }

@@ -139,15 +139,19 @@ struct Fixture {
         return sig;
     }
 
-    auto scan(ClientOffsets fallback = {}, unsigned failAt = 0,
-              std::span<const std::uint8_t> fileHeaders = {}) const {
-        return ScanOffsets([&](std::uintptr_t address, std::span<std::uint8_t> out) {
+    MemoryReader reader(unsigned failAt = 0) const {
+        return [this, failAt](std::uintptr_t address, std::span<std::uint8_t> out) {
             const auto rva = address - base;
             if (rva > bytes.size() || out.size() > bytes.size() - rva ||
                 (failAt && rva <= failAt && failAt - rva < out.size())) return false;
             std::ranges::copy(std::span(bytes).subspan(rva, out.size()), out.begin());
             return true;
-        }, base, fallback, fileHeaders);
+        };
+    }
+
+    auto scan(ClientOffsets fallback = {}, unsigned failAt = 0,
+              std::span<const std::uint8_t> fileHeaders = {}) const {
+        return ScanOffsets(reader(failAt), base, fallback, fileHeaders);
     }
 };
 
@@ -155,6 +159,27 @@ void Check(bool good, const char* message) {
     if (good) return;
     std::cerr << message << '\n';
     std::exit(1);
+}
+
+void TestConfiguredOffsets() {
+    Fixture fixture;
+    const auto sig = fixture.registration(text + 0x10);
+    const ClientOffsets configured{target, target - 0xb8, 0, sig, 0x120};
+    constexpr auto unrelatedCode = text + 0x200;
+    Check(fixture.scan(configured, unrelatedCode) == std::unexpected(ScanError::unreadable),
+          "full scan did not hit the unreadable code");
+    const auto result = ValidateConfiguredOffsets(fixture.reader(unrelatedCode), base, configured, {});
+    Check(result && result->offsets.sig_rva == sig && result->offsets.svc_value_off == 0x120,
+          "configured offsets required an unrelated code page");
+
+    auto wrong = configured;
+    wrong.uncensor_rva += 8;
+    wrong.svc_rva += 8;
+    Check(ValidateConfiguredOffsets(fixture.reader(), base, wrong, {}) == std::unexpected(ScanError::no_match),
+          "configured default did not match the decoded store destination");
+    fixture.put(sig, std::uint8_t{0x90});
+    Check(ValidateConfiguredOffsets(fixture.reader(), base, configured, {}) == std::unexpected(ScanError::no_match),
+          "accepted an invalid configured signature");
 }
 
 void TestSingleMatch() {
@@ -471,6 +496,7 @@ void TestLocaleDescriptor() {
 } // namespace
 
 int main() {
+    TestConfiguredOffsets();
     TestSingleMatch();
     TestStreamingBoundary();
     TestRejectNoMatch();
