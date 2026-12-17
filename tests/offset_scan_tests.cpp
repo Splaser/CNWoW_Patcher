@@ -385,6 +385,18 @@ void TestAutoExit() {
     Check(!ShouldAutoExit(anotherClientActive, false), "exited while another client was still being processed");
     Check(!ShouldAutoExit(completed, true), "exited while a locale worker was still running");
     Check(ShouldAutoExit(completed, false), "did not exit after completing successful patch work");
+
+    constexpr std::uint64_t delay = 120000;
+    const auto deadline = UpdateAutoExitDeadline(0, 1000, delay, true, true);
+    Check(deadline == 121000, "automatic exit did not start a two-minute countdown");
+    Check(UpdateAutoExitDeadline(deadline, 2000, delay, true, std::nullopt) == deadline,
+          "an unavailable status reset the automatic exit countdown");
+    Check(UpdateAutoExitDeadline(0, 2000, delay, true, std::nullopt) == 0,
+          "an unavailable status started the automatic exit countdown");
+    Check(UpdateAutoExitDeadline(deadline, 2000, delay, true, false) == 0,
+          "new patch work did not reset the automatic exit countdown");
+    Check(UpdateAutoExitDeadline(deadline, 2000, delay, false, std::nullopt) == 0,
+          "disabling automatic exit did not cancel its countdown");
 }
 
 void TestWtfConfig() {

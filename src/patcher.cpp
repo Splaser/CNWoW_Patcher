@@ -839,6 +839,14 @@ struct ServiceState {
 
 enum class ServiceResult { pending, applied, ambiguous };
 
+using ServiceTuple = std::array<std::uint32_t, serviceOne.size()>;
+
+struct ServiceProbe {
+    const char* stage = "object-name";
+    std::optional<ServiceTuple> current;
+    std::optional<ServiceTuple> configured;
+};
+
 static std::expected<std::uintptr_t, ServiceLiteralError> SharedServiceZero(HANDLE process, std::uintptr_t one) {
     MEMORY_BASIC_INFORMATION page{};
     if (VirtualQueryEx(process, reinterpret_cast<const void*>(one), &page, sizeof(page)) != sizeof(page) ||
@@ -858,7 +866,8 @@ static std::expected<std::uintptr_t, ServiceLiteralError> SharedServiceZero(HAND
 }
 
 static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
-                                      const ResolvedOffsets& resolved, bool fullViews, ServiceState& state) {
+                                      const ResolvedOffsets& resolved, bool fullViews, ServiceState& state,
+                                      ServiceProbe* probe) {
     const auto& offsets = resolved.offsets;
     std::uintptr_t primaryCandidate{}, fallbackCandidate{};
     const auto derived = ServiceObject(process, base, offsets.svc_rva, &primaryCandidate);
@@ -866,6 +875,7 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
     if (derived && fallback && derived != fallback) return ServiceResult::ambiguous;
     const auto object = derived ? derived : fallback;
     state.candidate = object ? object : primaryCandidate ? primaryCandidate : fallbackCandidate;
+    if (probe && !state.candidate) probe->stage = "object-pointer";
     state.tupleReady = false;
     if (state.object != object) {
         state.object = object;
@@ -875,8 +885,21 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
     if (!object) return ServiceResult::pending;
     const auto available = ReadObjectPrefix(process, object, snapshot.data(),
         fullViews ? sizeof(snapshot) : serviceValueEnd + sizeof(serviceOne));
-    if (!available || (fullViews && available != sizeof(snapshot))) return ServiceResult::pending;
     const auto fields = std::span(snapshot).first(available / sizeof(snapshot[0]));
+    if (probe) {
+        probe->stage = "object-prefix";
+        const auto readTuple = [&](std::uint32_t offset) -> std::optional<ServiceTuple> {
+            if (offset % sizeof(std::uint32_t) || offset > available || sizeof(ServiceTuple) > available - offset)
+                return std::nullopt;
+            ServiceTuple tuple{};
+            std::ranges::copy(fields.subspan(offset / sizeof(std::uint32_t), tuple.size()), tuple.begin());
+            return tuple;
+        };
+        probe->current = readTuple(0x10);
+        if (offsets.svc_value_off) probe->configured = readTuple(offsets.svc_value_off);
+    }
+    if (!available || (fullViews && available != sizeof(snapshot))) return ServiceResult::pending;
+    if (probe) probe->stage = "default-tuple";
     const auto offset = FindServiceValueOffset(fields, state.valueOffset ? state.valueOffset : offsets.svc_value_off);
     if (!offset)
         return offset.error() == ServiceValueError::ambiguous ? ServiceResult::ambiguous : ServiceResult::pending;
@@ -885,7 +908,6 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
 
     const auto objectRva = derived ? offsets.svc_rva : resolved.fallback_svc_rva;
     const auto defaultAddress = object + *offset;
-    using ServiceTuple = std::array<std::uint32_t, serviceOne.size()>;
     const auto readDefault = [&](ServiceTuple& tuple) {
         state.tupleReady = ServiceObject(process, base, objectRva) == object &&
             WritableAddress(process, defaultAddress, sizeof(tuple)) &&
@@ -905,10 +927,12 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
     if (!fullViews) return syncDefault();
 
     const auto currentView = std::span(snapshot).subspan(0x10 / sizeof(std::uint32_t)).first<serviceOne.size()>();
+    if (probe) probe->stage = "current-view";
     if (!IsServiceBoolean(currentView) || !WritableAddress(process, object, sizeof(snapshot)))
         return ServiceResult::pending;
 
     constexpr std::array<std::uint32_t, 4> slots{0x08, 0x50, 0x118, 0x160};
+    if (probe) probe->stage = "string-slots";
     std::array<char, slots.size()> slotValues{};
     std::uintptr_t onePointer = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
@@ -926,8 +950,10 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
     }
 
     ServiceTuple tuple{};
+    if (probe) probe->stage = "default-recheck";
     if (!readDefault(tuple)) return ServiceResult::pending;
 
+    if (probe) probe->stage = "synchronize";
     constexpr char zeroLiteral[] = "0";
     if (onePointer && state.zeroString) {
         char actual[sizeof(zeroLiteral)]{};
@@ -1148,8 +1174,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     }
     const auto elapsed = AgeMs(created);
     if (verifyOnly || GetTickCount64() >= end) {
-        ReadUncensorStatus(reader.get(), pid, base, *scanned, report);
-        return false;
+        return ReadUncensorStatus(reader.get(), pid, base, *scanned, report).has_value();
     }
 
     const WinHandle writer(OpenProcess(writeAccess, FALSE, pid));
@@ -1172,9 +1197,26 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         bool firstCheck = true;
+        std::optional<DWORD> lastRegion;
+        ServiceProbe lastProbe;
+        unsigned probeLines = 0;
         while (!stop.stop_requested() && g_thrRunning && GetTickCount64() < end) {
-            const auto result = NormalizeService(writer.get(), base, *scanned, fullViews, state);
+            ServiceProbe probe;
+            const bool trace = forever && !serviceSynchronized && probeLines < 12;
+            const bool checkRegion = firstCheck || trace;
+            const auto result = NormalizeService(writer.get(), base, *scanned, fullViews, state, trace ? &probe : nullptr);
             const auto checkedAt = AgeMs(created);
+            if (trace && (firstCheck || std::string_view(probe.stage) != lastProbe.stage ||
+                          probe.current != lastProbe.current || probe.configured != lastProbe.configured ||
+                          result == ServiceResult::applied)) {
+                const auto currentBefore = probe.current.value_or(ServiceTuple{});
+                const auto defaultBefore = probe.configured.value_or(ServiceTuple{});
+                PinLog("forever service probe pid=%lu age_ms=%llu stage=%s current_read=%d current=%08X/%u/%u configured_read=%d configured=%08X/%u/%u",
+                       pid, checkedAt, probe.stage, probe.current.has_value(), currentBefore[0], currentBefore[1], currentBefore[2],
+                       probe.configured.has_value(), defaultBefore[0], defaultBefore[1], defaultBefore[2]);
+                lastProbe = probe;
+                ++probeLines;
+            }
             if (result == ServiceResult::ambiguous) ambiguousService = true;
             if (firstCheck) {
                 firstCheck = false;
@@ -1183,10 +1225,12 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
                        pid, static_cast<unsigned long>(offsets.sig_rva), static_cast<unsigned long>(offsets.uncensor_rva),
                        static_cast<unsigned long>(offsets.svc_rva), elapsed, firstWrite, static_cast<unsigned>(current),
                        static_cast<unsigned long long>(state.candidate), state.object != 0, state.tupleReady);
-                if (offsets.region_rva) {
-                    DWORD region{};
-                    if (ReadMemory(reader.get(), base + offsets.region_rva, &region, sizeof(region)))
-                        PinLog("region probe=%lu pid=%lu", region, pid);
+            }
+            if (checkRegion && offsets.region_rva) {
+                DWORD region{};
+                if (ReadMemory(reader.get(), base + offsets.region_rva, &region, sizeof(region)) && lastRegion != region) {
+                    lastRegion = region;
+                    PinLog("region probe=%lu pid=%lu age_ms=%llu", region, pid, checkedAt);
                 }
             }
             if (ambiguousService) return;
@@ -1924,11 +1968,11 @@ static void PatchAll(void) {
     ScheduleLocaleScan();
 }
 
-static bool AutoExitReady() {
+static std::optional<bool> AutoExitReady() {
     const std::unique_lock patchLock(g_patchCS, std::try_to_lock);
-    if (!patchLock) return false;
+    if (!patchLock) return std::nullopt;
     const std::unique_lock pinLock(g_pinCS, std::try_to_lock);
-    if (!pinLock) return false;
+    if (!pinLock) return std::nullopt;
 
     const bool hasApplied = std::ranges::any_of(std::span(g_pinPids).first(g_pinN),
                                                [](const auto& pin) { return pin.applied; });
@@ -1939,7 +1983,8 @@ static bool AutoExitReady() {
     // Take a fresh snapshot so a newly launched client can keep the app open.
     std::array<DWORD, MAX_PROC + 1> pids{};
     std::array<ULONGLONG, MAX_PROC + 1> starts{};
-    const int count = FindProcesses(IsWowName, pids.data(), static_cast<int>(pids.size()), starts.data());
+    const int count = FindProcessesSnapshot(IsWowName, pids.data(), static_cast<int>(pids.size()), starts.data());
+    if (count < 0) return std::nullopt;
     if (count <= 0 || count > MAX_PROC) return false;
     std::array<ClientPatchProgress, MAX_PROC> progress{};
     for (int i = 0; i < count; ++i) {
@@ -2589,6 +2634,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_lblAdminHint, WM_SETFONT, (WPARAM)g_fontUI.get(), TRUE);
 
         g_autoExit = LoadAutoExit();
+        PinLog("auto exit: enabled=%d", g_autoExit);
         const HWND autoExit = CreateWindowExW(0, L"BUTTON", L"游戏正常运行 2 分钟后退出",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             bx, 301, 320, 36, hwnd, (HMENU)IDC_AUTO_EXIT, nullptr, nullptr);
@@ -2709,8 +2755,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         const bool autoExit = g_autoExit && !g_autoExitCancelled;
-        const bool ready = (g_slideWaiting || autoExit) && AutoExitReady();
-        if (g_slideWaiting && ready) {
+        const auto ready = (g_slideWaiting || autoExit) ? AutoExitReady() : std::nullopt;
+        if (g_slideWaiting && ready == true) {
             g_slideWaiting = false;
             g_slideCloseAt = now + SLIDE_CLOSE_MS;
         }
@@ -2720,12 +2766,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextIfChanged(g_btnStart, label);
         }
         static ULONGLONG autoExitAt = 0;
-        if (autoExit && ready && !SlideArmed() && !g_slideDragging) {
-            if (!autoExitAt) autoExitAt = now + AUTO_EXIT_DELAY_MS;
-        } else {
-            autoExitAt = 0;
-        }
-        if ((g_slideCloseAt && now >= g_slideCloseAt) || (autoExitAt && now >= autoExitAt)) {
+        const auto nextAutoExitAt = UpdateAutoExitDeadline(autoExitAt, now, AUTO_EXIT_DELAY_MS,
+                                                           autoExit && !SlideArmed() && !g_slideDragging, ready);
+        if (nextAutoExitAt != autoExitAt)
+            PinLog(nextAutoExitAt ? "auto exit: countdown started (120 seconds)" : "auto exit: countdown reset");
+        autoExitAt = nextAutoExitAt;
+        if ((g_slideCloseAt && now >= g_slideCloseAt) || (ready == true && autoExitAt && now >= autoExitAt)) {
             PinLog("auto exit: patch work completed");
             DestroyWindow(hwnd);
             return 0;
