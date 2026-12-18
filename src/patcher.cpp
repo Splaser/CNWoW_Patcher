@@ -829,6 +829,7 @@ static std::uintptr_t ServiceObject(HANDLE process, std::uintptr_t base, std::ui
 }
 
 struct ServiceState {
+    std::optional<std::array<std::uint32_t, serviceZero.size()>> initialTuple;
     std::uintptr_t object{};
     std::uintptr_t candidate{};
     std::uintptr_t zeroString{};
@@ -912,6 +913,7 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
         state.tupleReady = ServiceObject(process, base, objectRva) == object &&
             WritableAddress(process, defaultAddress, sizeof(tuple)) &&
             ReadMemory(process, defaultAddress, tuple.data(), sizeof(tuple)) && IsStableServiceBoolean(tuple);
+        if (state.tupleReady && !state.initialTuple) state.initialTuple = tuple;
         return state.tupleReady;
     };
     const auto syncDefault = [&] {
@@ -1174,7 +1176,8 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     }
     const auto elapsed = AgeMs(created);
     if (verifyOnly || GetTickCount64() >= end) {
-        return ReadUncensorStatus(reader.get(), pid, base, *scanned, report).has_value();
+        ReadUncensorStatus(reader.get(), pid, base, *scanned, report);
+        return false; // Readback updates the status, but this run did not apply a patch.
     }
 
     const WinHandle writer(OpenProcess(writeAccess, FALSE, pid));
@@ -1196,7 +1199,11 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     ServiceState state;
     std::jthread service;
     auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        // Catch the service object's first usable values during Forever startup.
+        constexpr ULONGLONG serviceProbeMs = 1200;
+        const auto probeEnd = std::min(end, GetTickCount64() + serviceProbeMs);
+        bool probing = kind == CK_FOREVER;
+        SetThreadPriority(GetCurrentThread(), probing ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_NORMAL);
         bool firstCheck = true;
         std::optional<DWORD> lastRegion;
         ServiceProbe lastProbe;
@@ -1257,10 +1264,22 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
                        !fullViews ? "default-only" :
                        !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared",
                        static_cast<unsigned long>(state.valueOffset));
+                if (kind == CK_FOREVER && state.initialTuple) {
+                    const auto& tuple = *state.initialTuple;
+                    PinLog("service initial tuple pid=%lu val=0x%X/%u/%u", pid, tuple[0], tuple[1], tuple[2]);
+                }
                 LogMsg(L"pid %lu: 反和谐服务对象已同步", pid);
             }
             const auto now = GetTickCount64();
             if (now >= end) break;
+            if (probing) {
+                if (!serviceSynchronized && now < probeEnd) {
+                    SwitchToThread();
+                    continue;
+                }
+                probing = false;
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
             const auto interval = now < fullEnd ? 10u : slowWriteIntervalMs;
             if (WaitForSingleObject(writer.get(), static_cast<DWORD>(std::min(end - now, interval))) != WAIT_TIMEOUT)
                 return;
