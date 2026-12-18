@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.38.0"
+#define APP_VER  L"v1.39.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -1190,6 +1190,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     // Keep service-object reads and writes off the startup byte writer.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     std::atomic_bool ambiguousService{false};
+    std::atomic_bool serviceSettled{false};
     bool serviceSynchronized = false;
     const bool fullViews = kind == CK_RETAIL || kind == CK_FOREVER;
     ServiceState state;
@@ -1200,7 +1201,10 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         std::optional<DWORD> lastRegion;
         ServiceProbe lastProbe;
         unsigned probeLines = 0;
+        ULONGLONG synchronizedSince = 0;
         while (!stop.stop_requested() && g_thrRunning && GetTickCount64() < end) {
+            const auto previousObject = state.object;
+            const auto previousField = state.valueOffset;
             ServiceProbe probe;
             const bool trace = forever && !serviceSynchronized && probeLines < 12;
             const bool checkRegion = firstCheck || trace;
@@ -1234,6 +1238,19 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
                 }
             }
             if (ambiguousService) return;
+            const auto checkedTick = GetTickCount64();
+            if (result != ServiceResult::applied) {
+                synchronizedSince = 0;
+            } else if (!synchronizedSince || state.object != previousObject || state.valueOffset != previousField) {
+                synchronizedSince = checkedTick;
+            } else if (checkedTick - synchronizedSince >= serviceSettleMs) {
+                UncensorReport settledReport;
+                if (ReadUncensorStatus(reader.get(), pid, base, *scanned, settledReport, &state)) {
+                    serviceSettled = true;
+                    return;
+                }
+                synchronizedSince = 0;
+            }
             if (result == ServiceResult::applied && !serviceSynchronized) {
                 serviceSynchronized = true;
                 PinLog("service synchronized pid=%lu age_ms=%llu zero=%s voff=0x%lX", pid, checkedAt,
@@ -1260,7 +1277,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     DWORD writerError = ERROR_SUCCESS;
     bool writerFailed = false;
     const BYTE zero = 0;
-    for (int failures = 0; g_thrRunning && !ambiguousService && GetTickCount64() < end;) {
+    for (int failures = 0; g_thrRunning && !ambiguousService && !serviceSettled && GetTickCount64() < end;) {
         if (!WriteMemory(writer.get(), address, &zero, sizeof(zero))) {
             if (++failures > 64) {
                 writerError = GetLastError();
@@ -1290,6 +1307,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         if (!finishedWindow) service.request_stop();
         service.join();
     }
+    if (serviceSettled) PinLog("anti early stop pid=%lu writes=%u", pid, writes);
     if (ambiguousService) {
         SetImageReady(pid, created, false);
         PinLog("service ambiguous pid=%lu", pid);
@@ -1302,7 +1320,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         return accessFailure("write-default", writerError);
 
     const auto verified = ReadUncensorStatus(reader.get(), pid, base, *scanned, report, &state, ambiguousService);
-    if (!finishedWindow || !writes || writerFailed || !verified) return false;
+    if ((!finishedWindow && !serviceSettled) || !writes || writerFailed || !verified) return false;
     CacheOffsets(kind, *verified, version);
     return true;
 }
