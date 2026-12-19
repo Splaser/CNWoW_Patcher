@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.39.0"
+#define APP_VER  L"v1.40.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -421,6 +421,7 @@ static std::array<ClientOffsets, CK_NONE> g_offsets;
 static std::array<std::optional<ClientVersion>, CK_NONE> g_clientVersions;
 static std::mutex g_offsetsMutex;
 static std::filesystem::path g_iniCachePath;
+static bool g_iniCacheWritable{};
 
 static ClientOffsets OffsetHints(ClientKind kind, const std::optional<ClientVersion>& actual, bool& versionMatches) {
     const std::lock_guard lock(g_offsetsMutex);
@@ -612,21 +613,37 @@ static std::optional<std::uint32_t> ParseOffset(const std::wstring& text, bool o
     return static_cast<std::uint32_t>(value);
 }
 
+static bool ProbeIniCache(const std::filesystem::path& path) {
+    if (path.empty()) return false;
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))
+        return false;
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(path.parent_path().c_str(), L"ini", 0, temporary)) return false;
+    const WinHandle probe(CreateFileW(temporary, GENERIC_WRITE | DELETE, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+    if (probe.get() == INVALID_HANDLE_VALUE) {
+        DeleteFileW(temporary);
+        return false;
+    }
+    constexpr char byte = ' ';
+    DWORD written{};
+    return WriteFile(probe.get(), &byte, sizeof(byte), &written, nullptr) && written == sizeof(byte);
+}
+
 static void LoadOffsets() {
     wchar_t modulePath[1200]{};
     const auto length = GetModuleFileNameW(nullptr, modulePath, std::size(modulePath));
     const std::filesystem::path module = length && length < std::size(modulePath)
         ? std::filesystem::path(modulePath) : std::filesystem::path{};
-    const auto user = module.empty() ? std::filesystem::path{} : module.parent_path() / iniFilename;
     if (!AppDataDirectory().empty()) g_iniCachePath = AppDataDirectory() / iniFilename;
+    g_iniCacheWritable = ProbeIniCache(g_iniCachePath);
     const auto exeTime = IniFileTime(module);
     const auto cacheTime = IniFileTime(g_iniCachePath);
-    const auto source = SelectIniSource(IniFileTime(user), exeTime, cacheTime);
-    const auto* file = source == IniSource::file ? &user : source == IniSource::cache ? &g_iniCachePath : nullptr;
     PinLog("module=%s", Utf8(module.c_str()).c_str());
-    PinLog("ini user=%s", Utf8(user.c_str()).c_str());
     PinLog("ini cache=%s", Utf8(g_iniCachePath.c_str()).c_str());
-    PinLog("ini source=%s", source == IniSource::file ? "file" : source == IniSource::cache ? "cache" : "embedded");
+    PinLog("ini write probe ok=%d", g_iniCacheWritable);
+    PinLog("ini source=%s", cacheTime ? "cache" : "embedded");
 
     const auto ini = EmbeddedOffsetsIni();
     const auto embeddedValue = [&](const wchar_t* section, const wchar_t* key) {
@@ -635,8 +652,8 @@ static void LoadOffsets() {
     };
     const auto fileValue = [&](const wchar_t* section, const wchar_t* key) -> std::optional<std::wstring> {
         wchar_t text[128]{};
-        if (!file) return std::nullopt;
-        const auto count = GetPrivateProfileStringW(section, key, L"", text, std::size(text), file->c_str());
+        if (!cacheTime) return std::nullopt;
+        const auto count = GetPrivateProfileStringW(section, key, L"", text, std::size(text), g_iniCachePath.c_str());
         if (!count) return std::nullopt;
         return count < std::size(text) - 1 ? std::wstring(text, count) : std::wstring{};
     };
@@ -644,8 +661,7 @@ static void LoadOffsets() {
         const auto* section = iniSections[i];
         const auto versionText = fileValue(section, L"version");
         const auto version = versionText ? ParseClientVersion(*versionText) : std::nullopt;
-        const bool useOverrides = (!versionText || version.has_value()) &&
-                                  (source != IniSource::cache || cacheTime >= exeTime || version.has_value());
+        const bool useOverrides = version || (!versionText && cacheTime >= exeTime);
         bool usedOverride = false;
         for (const auto& [key, member] : offsetIniFields) {
             const bool objectField = member == &ClientOffsets::svc_value_off;
@@ -2175,8 +2191,9 @@ static COLORREF BuildClientStatus(wchar_t* out, std::size_t cap, bool& requiresA
         const auto result = probing ? LocaleResult::pending : locale->lastResult;
         switch (result) {
         case LocaleResult::applied:
-            swprintf(ui, std::size(ui), L" · 界面√ %d.0", locale->target + 1);
-            verified = true;
+            swprintf(ui, std::size(ui), locale->parsedDone ? L" · 界面√ %d.0" : L" · 界面只读回查 %d.0",
+                     locale->target + 1);
+            verified = locale->parsedDone;
             break;
         case LocaleResult::write_error: status = L"界面写入失败"; break;
         case LocaleResult::readback_unreadable: status = L"界面未读回"; break;
@@ -2206,9 +2223,9 @@ static COLORREF BuildClientStatus(wchar_t* out, std::size_t cap, bool& requiresA
             break;
         case AntiState::checked: {
             const int checks = (report.defaultValue == Readback::verified) + (report.cvar == Readback::verified);
-            verified |= checks > 0;
+            verified |= client.applied && checks == 2;
             issue |= checks < 2;
-            if (checks == 2) anti = L" · 反和谐√";
+            if (checks == 2) anti = client.applied ? L" · 反和谐√" : L" · 反和谐已回读，未确认本轮生效";
             else if (checks == 1) anti = L" · 反和谐部分验证";
             else if (report.defaultValue == Readback::mismatch || report.cvar == Readback::mismatch)
                 anti = L" · 反和谐值不对";
@@ -2233,7 +2250,8 @@ static void UpdateUI(void) {
     SetDot(g_dotStatus, &g_statusColor, color);
     UpdateTrayStatus(status);
 
-    SetTextIfChanged(g_lblAdminHint, requiresAdmin ? L"请以管理员身份重新运行补丁器" : L"");
+    SetTextIfChanged(g_lblAdminHint, requiresAdmin ? L"请以管理员身份重新运行补丁器" :
+                     !g_iniCacheWritable ? L"AppData 配置缓存不可写" : L"");
 }
 
 static void OpenLogWindow(void);

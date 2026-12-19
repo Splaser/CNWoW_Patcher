@@ -327,12 +327,6 @@ void TestOffsetConfiguration() {
         "wow_classic||5.5.4.71317\r\nwow||12.1.7.71423\r\n";
     Check(FindBuildInfoVersion(builds, "wow") == ClientVersion{12, 1, 7, 71423} &&
           !FindBuildInfoVersion(builds, "wowf"), "build info selected the wrong client product");
-    Check(SelectIniSource(0, 100, 0) == IniSource::embedded, "missing INIs did not select embedded defaults");
-    Check(SelectIniSource(100, 100, 0) == IniSource::embedded, "a sidecar tied with the EXE was selected");
-    Check(SelectIniSource(101, 100, 101) == IniSource::cache, "a sidecar tied with the cache was selected");
-    Check(SelectIniSource(98, 100, 99) == IniSource::cache, "an existing cache did not overlay the defaults");
-    Check(SelectIniSource(102, 100, 101) == IniSource::file, "the newest sidecar was ignored");
-
     constexpr std::string_view defaults =
         "\xEF\xBB\xBF[retail]\r\n"
         " ; sig_rva = 0x20000\r\n"

@@ -12,8 +12,6 @@
 #include <optional>
 #include <string_view>
 
-enum class IniSource { embedded, cache, file };
-
 using ClientVersion = std::array<std::uint32_t, 4>;
 
 inline std::optional<ClientVersion> ParseClientVersion(std::wstring_view text) {
@@ -75,11 +73,6 @@ inline std::optional<ClientVersion> FindBuildInfoVersion(std::string_view data, 
         }
     }
     return std::nullopt;
-}
-
-constexpr IniSource SelectIniSource(std::uint64_t user, std::uint64_t exe, std::uint64_t cache) {
-    if (user > exe && user > cache) return IniSource::file;
-    return cache ? IniSource::cache : IniSource::embedded;
 }
 
 inline std::string_view EmbeddedIniValue(std::string_view ini, std::string_view section, std::string_view key) {
