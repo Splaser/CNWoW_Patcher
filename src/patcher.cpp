@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.40.0"
+#define APP_VER  L"v1.41.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -218,6 +218,9 @@ static void StopWorkers() {
     for (const auto& thread : threads) WaitForSingleObject(thread.get(), INFINITE);
 }
 
+static void PinLog(const char* fmt, ...);
+static std::string Utf8(const wchar_t* value);
+
 static void LogMsg(const wchar_t *fmt, ...) {
     wchar_t line[std::size(g_logBuf[0])]{};
     SYSTEMTIME st{};
@@ -229,6 +232,8 @@ static void LogMsg(const wchar_t *fmt, ...) {
     va_start(ap, fmt);
     _vsnwprintf(line + prefix, std::size(line) - prefix - 1, fmt, ap);
     va_end(ap);
+    line[std::size(line) - 1] = L'\0';
+    PinLog("%s", Utf8(line + prefix).c_str());
     const std::lock_guard lock(g_logCS);
     std::ranges::copy(line, g_logBuf[g_logHead]);
     g_logHead = (g_logHead + 1) % 64;
@@ -502,14 +507,13 @@ static BYTE* FindWowModuleBase(HANDLE process, DWORD pid) {
     return nullptr;
 }
 
-static void TrimPinLog(const wchar_t* path) {
+static void TrimPinLog(const wchar_t* path, std::size_t tailLimit) {
     // Leave the log alone if another instance currently has it open for writing.
     const File file(_wfsopen(path, L"r+b", _SH_DENYWR));
     if (!file || _fseeki64(file.get(), 0, SEEK_END) != 0) return;
     const auto length = _ftelli64(file.get());
     if (length <= 0) return;
-    // Leave room for this launch's session marker.
-    const auto bytes = static_cast<std::size_t>(std::min<long long>(length, pinLogMaxBytes - 128));
+    const auto bytes = static_cast<std::size_t>(std::min<long long>(length, tailLimit));
     const auto start = length - bytes;
     try {
         std::string tail(bytes, '\0');
@@ -553,11 +557,13 @@ static std::filesystem::path LogDirectory() {
 static void PinLog(const char *fmt, ...) {
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
-    static File file([] {
+    static const auto path = [] {
         const auto directory = LogDirectory();
-        if (directory.empty()) return static_cast<FILE*>(nullptr);
-        const auto path = directory / L"cnwow_pin.log";
-        TrimPinLog(path.c_str());
+        return directory.empty() ? std::filesystem::path{} : directory / L"cnwow_pin.log";
+    }();
+    if (path.empty()) return;
+    static File file([] {
+        TrimPinLog(path.c_str(), pinLogMaxBytes - 8192);
         return _wfopen(path.c_str(), L"a");
     }());
     if (!file) return;
@@ -570,6 +576,11 @@ static void PinLog(const char *fmt, ...) {
     va_end(ap);
     fputc('\n', file.get());
     fflush(file.get());
+    if (_ftelli64(file.get()) >= static_cast<long long>(pinLogMaxBytes)) {
+        file.reset();
+        TrimPinLog(path.c_str(), 3 * 1024 * 1024);
+        file.reset(_wfopen(path.c_str(), L"a"));
+    }
 }
 
 static std::string Utf8(const wchar_t* value) {
@@ -640,10 +651,8 @@ static void LoadOffsets() {
     g_iniCacheWritable = ProbeIniCache(g_iniCachePath);
     const auto exeTime = IniFileTime(module);
     const auto cacheTime = IniFileTime(g_iniCachePath);
-    PinLog("module=%s", Utf8(module.c_str()).c_str());
-    PinLog("ini cache=%s", Utf8(g_iniCachePath.c_str()).c_str());
-    PinLog("ini write probe ok=%d", g_iniCacheWritable);
-    PinLog("ini source=%s", cacheTime ? "cache" : "embedded");
+    PinLog("ini cache=%s source=%s writable=%d", Utf8(g_iniCachePath.c_str()).c_str(),
+           cacheTime ? "cache" : "embedded", g_iniCacheWritable);
 
     const auto ini = EmbeddedOffsetsIni();
     const auto embeddedValue = [&](const wchar_t* section, const wchar_t* key) {
@@ -1937,7 +1946,8 @@ static DWORD WINAPI FullScanThread(LPVOID parameter) {
             result = LocaleResult::unreadable;
         }
     }
-    if (job->verifyOnly && (result == LocaleResult::unreadable || result == LocaleResult::stopped))
+    if (job->verifyOnly && (result == LocaleResult::no_match || result == LocaleResult::unreadable ||
+                            result == LocaleResult::stopped))
         result = LocaleResult::readback_unreadable;
     const std::lock_guard lock(g_patchCS);
     g_fullScanBusy = false;
@@ -2983,7 +2993,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         }
         return 0;
     }
-    PinLog("session start pid=%lu", GetCurrentProcessId());
+    wchar_t self[1200]{};
+    const auto selfLength = GetModuleFileNameW(nullptr, self, std::size(self));
+    PinLog("session start pid=%lu ver=%s module=%s", GetCurrentProcessId(), Utf8(APP_VER L"-cpp").c_str(),
+           selfLength && selfLength < std::size(self) ? Utf8(self).c_str() : "?");
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
