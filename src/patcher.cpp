@@ -1111,7 +1111,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     const bool forever = kind == CK_FOREVER;
     constexpr ULONGLONG signatureWaitMs = 2500;
     constexpr ULONGLONG foreverRescanMs = 5000;
-    const auto readEnd = verifyOnly ? now + (forever ? signatureWaitMs + foreverRescanMs : 2500) : end;
+    const auto readEnd = verifyOnly ? now + (forever ? signatureWaitMs + foreverRescanMs : standardScanMs) : end;
 
     wchar_t portal[32]{};
     const bool knownPortal = ReadWtfPortal(path, portal, std::size(portal));
@@ -1168,19 +1168,24 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         }
         if (!scanned) {
             scanned = std::unexpected(ScanError::unreadable);
-            const auto scanEnd = std::min(GetTickCount64() + (forever ? foreverRescanMs : 2500), readEnd);
+            const auto scanEnd = std::min(GetTickCount64() + (forever ? foreverRescanMs : standardScanMs), readEnd);
             phaseEnd = forever ? scanEnd : readEnd;
             if (forever) PinLog("forever full PE scan pid=%lu", pid);
+            unsigned attempts = 0;
             do {
                 if (!g_thrRunning) return false;
                 if (GetTickCount64() >= phaseEnd) break;
                 base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
-                if (base) scanned = ScanOffsets(read, base, fallback, headers);
+                if (base) {
+                    ++attempts;
+                    scanned = ScanOffsets(read, base, fallback, headers);
+                }
                 if (scanned) break;
-                const auto error = scanned.error();
-                const bool starting = error == ScanError::no_match && (forever || AgeMs(created) < 1000);
-                if (error != ScanError::unreadable && !starting) break;
+                if (!ShouldRetryScan(scanned.error(), forever, kind == CK_RETAIL, AgeMs(created))) break;
             } while (GetTickCount64() < scanEnd && WaitForSingleObject(reader.get(), 25) == WAIT_TIMEOUT);
+            if (kind == CK_RETAIL)
+                PinLog("retail PE scan pid=%lu attempts=%u age_ms=%llu status=%d", pid, attempts, AgeMs(created),
+                       scanned ? -1 : static_cast<int>(scanned.error()));
         }
     } catch (const std::bad_alloc&) {
         scanned = std::unexpected(ScanError::unreadable);

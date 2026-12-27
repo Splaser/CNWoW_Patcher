@@ -458,6 +458,12 @@ void TestLocalePrefixes() {
 }
 
 void TestPinRetry() {
+    Check(ShouldRetryScan(ScanError::no_match, false, true, 1100), "Retail stopped after a slow first scan");
+    Check(!ShouldRetryScan(ScanError::no_match, false, true, 2500), "Retail exceeded the startup grace period");
+    Check(!ShouldRetryScan(ScanError::no_match, false, false, 1100), "extended Classic startup retries");
+    Check(ShouldRetryScan(ScanError::no_match, true, false, 3000), "shortened Forever rescan");
+    Check(!ShouldRetryScan(ScanError::ambiguous, false, true, 400), "retried an ambiguous Retail match");
+    Check(!ShouldRetryScan(ScanError::invalid_image, false, true, 400), "retried an invalid Retail image");
     Check(patchWindowMs == 20000 && fullWriteWindowMs == 10000 && slowWriteIntervalMs == 50,
           "startup pacing differs from upstream");
     Check(!ShouldRetryPin(true, true, 2000, 4000), "started a duplicate worker");
