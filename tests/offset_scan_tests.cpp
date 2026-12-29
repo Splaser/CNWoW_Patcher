@@ -305,6 +305,13 @@ void TestServiceValues() {
     Check(FindServiceValueOffset(object, offset) == offset, "rejected a validated zero default");
     Check(FindServiceValueOffset(object, 0) == std::unexpected(ServiceValueError::not_ready),
           "selected an unverified zero field");
+    const auto validSlot = [](std::uint32_t field) { return field == 0x140; };
+    std::ranges::copy(serviceOne, object.begin() + 0x140 / 4);
+    Check(FindServiceValueOffset(object, 0x230, validSlot) == 0x140, "trusted a stale heap offset");
+    Check(FindServiceValueOffset(object, offset, validSlot) == 0x140, "trusted an unrelated zero tuple");
+    std::ranges::copy(serviceOne, at);
+    Check(FindServiceValueOffset(object, 0, validSlot) == 0x140, "counted a tuple without a string slot");
+    std::ranges::fill(object, 0);
     std::ranges::copy(mixed, at);
     Check(FindServiceValueOffset(object, offset) == std::unexpected(ServiceValueError::not_ready),
           "accepted a mixed default at the configured offset");

@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.41.0"
+#define APP_VER  L"v1.42.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -853,6 +853,18 @@ static std::uintptr_t ServiceObject(HANDLE process, std::uintptr_t base, std::ui
     return UserPointer(object) && ServiceHasName(process, object) ? object : 0;
 }
 
+static auto ValidatedServiceField(HANDLE process, std::span<const std::uint32_t> fields,
+                                  std::uint32_t hint, bool fullViews) {
+    return FindServiceValueOffset(fields, hint, [&](std::uint32_t offset) {
+        if (!fullViews) return true;
+        std::uintptr_t pointer{};
+        std::memcpy(&pointer, std::as_bytes(fields).data() + offset - sizeof(pointer), sizeof(pointer));
+        char literal[2]{};
+        return UserPointer(pointer) && ReadMemory(process, pointer, literal, sizeof(literal)) &&
+               literal[1] == 0 && (literal[0] == '0' || literal[0] == '1');
+    });
+}
+
 struct ServiceState {
     std::optional<std::array<std::uint32_t, serviceZero.size()>> initialTuple;
     std::uintptr_t object{};
@@ -926,7 +938,7 @@ static ServiceResult NormalizeService(HANDLE process, std::uintptr_t base,
     }
     if (!available || (fullViews && available != sizeof(snapshot))) return ServiceResult::pending;
     if (probe) probe->stage = "default-tuple";
-    const auto offset = FindServiceValueOffset(fields, state.valueOffset ? state.valueOffset : offsets.svc_value_off);
+    const auto offset = ValidatedServiceField(process, fields, state.valueOffset ? state.valueOffset : offsets.svc_value_off, fullViews);
     if (!offset)
         return offset.error() == ServiceValueError::ambiguous ? ServiceResult::ambiguous : ServiceResult::pending;
     state.valueOffset = *offset;
@@ -1041,7 +1053,7 @@ struct PinJob { DWORD pid; ULONGLONG start; };
 
 static std::optional<ClientOffsets> ReadUncensorStatus(
     HANDLE reader, DWORD pid, std::uintptr_t base, const ResolvedOffsets& offsets,
-    UncensorReport& report, const ServiceState* state = nullptr, bool ambiguous = false) {
+    UncensorReport& report, bool fullViews, const ServiceState* state = nullptr, bool ambiguous = false) {
     BYTE value{};
     if (ReadMemory(reader, base + offsets.offsets.uncensor_rva, &value, sizeof(value)))
         report.defaultValue = value == 0 ? Readback::verified : Readback::mismatch;
@@ -1058,7 +1070,7 @@ static std::optional<ClientOffsets> ReadUncensorStatus(
                 std::array<std::uint32_t, 0x160 / sizeof(std::uint32_t)> fields{};
                 const auto length = ReadObjectPrefix(reader, object, fields.data(), sizeof(fields));
                 const auto snapshot = std::span(fields).first(length / sizeof(fields[0]));
-                field = FindServiceValueOffset(snapshot, offsets.offsets.svc_value_off).value_or(0);
+                field = ValidatedServiceField(reader, snapshot, offsets.offsets.svc_value_off, fullViews).value_or(0);
             }
             if (object && field && ReadMemory(reader, object + field, cvar.data(), sizeof(cvar))) {
                 report.cvar = cvar == serviceZero ? Readback::verified : Readback::mismatch;
@@ -1109,6 +1121,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     const auto fullEnd = initialAge < fullWriteWindowMs ? now + (fullWriteWindowMs - initialAge) : now;
     const bool verifyOnly = initialAge >= PATCH_ACTIVE_MS;
     const bool forever = kind == CK_FOREVER;
+    const bool fullViews = kind == CK_RETAIL || forever;
     constexpr ULONGLONG signatureWaitMs = 2500;
     constexpr ULONGLONG foreverRescanMs = 5000;
     const auto readEnd = verifyOnly ? now + (forever ? signatureWaitMs + foreverRescanMs : standardScanMs) : end;
@@ -1206,7 +1219,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     }
     const auto elapsed = AgeMs(created);
     if (verifyOnly || GetTickCount64() >= end) {
-        ReadUncensorStatus(reader.get(), pid, base, *scanned, report);
+        ReadUncensorStatus(reader.get(), pid, base, *scanned, report, fullViews);
         return false; // Readback updates the status, but this run did not apply a patch.
     }
 
@@ -1225,7 +1238,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     std::atomic_bool ambiguousService{false};
     std::atomic_bool serviceSettled{false};
     bool serviceSynchronized = false;
-    const bool fullViews = kind == CK_RETAIL || kind == CK_FOREVER;
+
     ServiceState state;
     std::jthread service;
     auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
@@ -1282,7 +1295,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
                 synchronizedSince = checkedTick;
             } else if (checkedTick - synchronizedSince >= serviceSettleMs) {
                 UncensorReport settledReport;
-                if (ReadUncensorStatus(reader.get(), pid, base, *scanned, settledReport, &state)) {
+                if (ReadUncensorStatus(reader.get(), pid, base, *scanned, settledReport, fullViews, &state)) {
                     serviceSettled = true;
                     return;
                 }
@@ -1368,7 +1381,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     if (writerFailed && !finishedWindow && WaitForSingleObject(writer.get(), 0) == WAIT_TIMEOUT)
         return accessFailure("write-default", writerError);
 
-    const auto verified = ReadUncensorStatus(reader.get(), pid, base, *scanned, report, &state, ambiguousService);
+    const auto verified = ReadUncensorStatus(reader.get(), pid, base, *scanned, report, fullViews, &state, ambiguousService);
     if ((!finishedWindow && !serviceSettled) || !writes || writerFailed || !verified) return false;
     CacheOffsets(kind, *verified, version);
     return true;
