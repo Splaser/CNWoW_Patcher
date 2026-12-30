@@ -41,13 +41,13 @@
 
 ## 编译与测试
 
-需要 CMake 3.24+、Git 和支持 C++23 的 Visual Studio C++ 工具链。构建脚本生成 Windows x64 Release 版并运行自测。发布工作流会在打包前运行同一套测试。
+需要 CMake 3.24+、Git 和支持 C++23 的 Windows x64 工具链。使用 Ninja 时，需在当前终端提供 x64 编译器。构建脚本生成 Release 版并运行自测。发布工作流会在打包前运行同一套测试。
 
 ```powershell
 .\build-release.ps1
 ```
 
-可执行文件和许可证位于 `build/Release/`。
+脚本会输出 EXE 的完整路径。Visual Studio 和 Ninja Multi-Config 的产物位于 `build/Release/`，单配置 Ninja 的产物位于 `build/`。
 
 ## 许可证
 
