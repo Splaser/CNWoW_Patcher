@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.43.0"
+#define APP_VER  L"v1.45.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -261,33 +261,41 @@ static BOOL ContainsNoCase(const wchar_t *hay, const wchar_t *needle) {
         if (_wcsnicmp(p, needle, n) == 0) return TRUE;
     return FALSE;
 }
-static ClientKind KindFromPath(const wchar_t *path) {
-    if (!path || !path[0]) return CK_RETAIL;  // 拿不到路径时保持原行为（按正式服）
-    if (ContainsNoCase(path, L"_forever_")) return CK_FOREVER;
-    if (ContainsNoCase(path, L"_classic_era")) return CK_CLASSIC_ERA;
-    if (ContainsNoCase(path, L"_anniversary_")) return CK_ANNIVERSARY;
-    if (ContainsNoCase(path, L"_classic_titan_")) return CK_CLASSIC_TITAN;  // 时光服（泰坦重铸）
-    if (ContainsNoCase(path, L"_classic_")) return CK_CLASSIC;              // 熊猫人等怀旧服
-    if (ContainsNoCase(path, L"_retail_")) return CK_RETAIL;
-    return CK_NONE;
-}
-typedef struct {
+struct ClientMeta {
     ClientKind kind;
-    const wchar_t *label;
-} ClientMeta;
-static const ClientMeta g_metaClients[] = {
-    { CK_RETAIL,        L"正式服" },
-    { CK_FOREVER,       L"无限服" },
-    { CK_CLASSIC_TITAN, L"时光服" },
-    { CK_CLASSIC,       L"熊猫人怀旧" },
-    { CK_ANNIVERSARY,   L"周年服" },
-    { CK_CLASSIC_ERA,   L"经典旧世" },
+    const wchar_t* folder;
+    const wchar_t* label;
+    const wchar_t* section;
+    std::string_view product;
 };
-static const ClientMeta *MetaForKind(ClientKind k) {
-    for (int i = 0; i < (int)(sizeof(g_metaClients) / sizeof(g_metaClients[0])); i++)
-        if (g_metaClients[i].kind == k) return &g_metaClients[i];
-    return NULL;
+
+static constexpr ClientMeta clients[] = {
+    { CK_RETAIL,        L"_retail_",        L"正式服",    L"retail",        "wow" },
+    { CK_FOREVER,       L"_forever_",       L"无限服",    L"forever",       "wowf" },
+    { CK_CLASSIC_ERA,   L"_classic_era",    L"经典旧世",  L"classic_era",   "wow_classic_era" },
+    { CK_ANNIVERSARY,   L"_anniversary_",   L"周年服",    L"anniversary",   "wow_anniversary" },
+    { CK_CLASSIC_TITAN, L"_classic_titan_", L"时光服",    L"classic_titan", "wow_classic_titan" },
+    { CK_CLASSIC,       L"_classic_",       L"熊猫人怀旧", L"classic",       "wow_classic" },
+};
+static_assert(std::size(clients) == CK_NONE);
+static_assert([] {
+    for (std::size_t i = 0; i < std::size(clients); ++i)
+        if (clients[i].kind != i) return false;
+    return true;
+}());
+
+static ClientKind KindFromPath(const wchar_t* path) {
+    if (!path || !*path) return CK_RETAIL;
+    // Match the specific Classic directories before the generic _classic_ prefix.
+    for (const auto& client : clients)
+        if (client.kind != CK_RETAIL && ContainsNoCase(path, client.folder)) return client.kind;
+    return ContainsNoCase(path, clients[CK_RETAIL].folder) ? CK_RETAIL : CK_NONE;
 }
+
+static const ClientMeta* MetaForKind(ClientKind kind) {
+    return static_cast<unsigned>(kind) < std::size(clients) ? &clients[kind] : nullptr;
+}
+
 // 快速进程枚举：NtQuerySystemInformation(SystemProcessInformation) 单次系统调用，
 // 比 Toolhelp 快一个数量级，适合 100ms 级轮询。布局只取到 UniqueProcessId（x64）。
 typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNI_STR;
@@ -418,9 +426,6 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
 }
 
 // ---- 反和谐: overrideArchive 默认值锁定 ----
-static constexpr std::array<const wchar_t*, CK_NONE> iniSections{
-    L"retail", L"forever", L"classic_era", L"anniversary", L"classic_titan", L"classic",
-};
 static constexpr wchar_t iniFilename[] = L"CN-WoW Patcher.ini";
 static std::array<ClientOffsets, CK_NONE> g_offsets;
 static std::array<std::optional<ClientVersion>, CK_NONE> g_clientVersions;
@@ -467,15 +472,12 @@ static std::optional<ClientVersion> ReadClientVersion(const wchar_t* path, Clien
         }
     }
 
-    constexpr std::array<std::string_view, CK_NONE> products{
-        "wow", "wowf", "wow_classic_era", "wow_anniversary", "wow_classic_titan", "wow_classic",
-    };
     const auto buildInfo = std::filesystem::path(path).parent_path().parent_path() / L".build.info";
     if (const File file(_wfopen(buildInfo.c_str(), L"rb")); file) {
         std::array<char, 65536> buffer;
         const auto size = fread(buffer.data(), 1, buffer.size(), file.get());
         if (!ferror(file.get()) && size < buffer.size()) {
-            const auto version = FindBuildInfoVersion(std::string_view(buffer.data(), size), products[kind]);
+            const auto version = FindBuildInfoVersion(std::string_view(buffer.data(), size), clients[kind].product);
             if (version) return version;
         }
     }
@@ -666,8 +668,8 @@ static void LoadOffsets() {
         if (!count) return std::nullopt;
         return count < std::size(text) - 1 ? std::wstring(text, count) : std::wstring{};
     };
-    for (std::size_t i = 0; i < iniSections.size(); ++i) {
-        const auto* section = iniSections[i];
+    for (std::size_t i = 0; i < std::size(clients); ++i) {
+        const auto* section = clients[i].section;
         const auto versionText = fileValue(section, L"version");
         const auto version = versionText ? ParseClientVersion(*versionText) : std::nullopt;
         const bool useOverrides = version || (!versionText && cacheTime >= exeTime);
@@ -713,7 +715,7 @@ static void CacheOffsets(ClientKind kind, const ClientOffsets& offsets, const st
     if (g_iniCachePath.empty() || (g_clientVersions[kind] == version && std::ranges::all_of(offsetIniFields, [&](const auto& field) {
         return hints.*field.member == offsets.*field.member;
     }))) return;
-    const auto* section = iniSections[kind];
+    const auto* section = clients[kind].section;
     if (SaveIniOffsets(g_iniCachePath, section, offsets, version)) {
         hints = offsets;
         g_clientVersions[kind] = version;
