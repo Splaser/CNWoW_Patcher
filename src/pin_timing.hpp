@@ -7,6 +7,13 @@
 inline constexpr std::uint64_t patchWindowMs = 20000;
 inline constexpr std::uint64_t fullWriteWindowMs = 10000;
 inline constexpr std::uint64_t slowWriteIntervalMs = 50;
+inline constexpr std::uint64_t processPollMs = 25;
+inline constexpr std::uint64_t serviceProbeMs = 3000;
+
+constexpr bool TightServiceProbe(std::uint64_t elapsed) {
+    return elapsed >= 400 && elapsed < 1200;
+}
+
 inline constexpr std::uint64_t serviceSettleMs = 500;
 inline constexpr std::uint64_t pinRetryIntervalMs = 1000;
 inline constexpr std::uint64_t standardScanMs = 2500;

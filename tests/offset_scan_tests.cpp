@@ -465,6 +465,8 @@ void TestLocalePrefixes() {
 }
 
 void TestPinRetry() {
+    Check(!TightServiceProbe(399) && TightServiceProbe(400) && TightServiceProbe(1199) &&
+          !TightServiceProbe(1200), "incorrect startup service probe interval");
     Check(ShouldRetryScan(ScanError::no_match, false, true, 1100), "Retail stopped after a slow first scan");
     Check(!ShouldRetryScan(ScanError::no_match, false, true, 2500), "Retail exceeded the startup grace period");
     Check(!ShouldRetryScan(ScanError::no_match, false, false, 1100), "extended Classic startup retries");

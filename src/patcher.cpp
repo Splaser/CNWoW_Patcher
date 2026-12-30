@@ -1155,7 +1155,9 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     }
 
     // Code sections become readable in stages during startup.
-    if (const auto age = AgeMs(created); age < 200) {
+    const bool checkConfigured = forever && versionMatches && fallback.sig_rva &&
+                                 fallback.uncensor_rva && fallback.svc_rva;
+    if (const auto age = AgeMs(created); !checkConfigured && age < 200) {
         if (WaitForSingleObject(reader.get(), 200 - static_cast<DWORD>(age)) != WAIT_TIMEOUT) return false;
     }
 
@@ -1168,12 +1170,18 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     };
     const auto headers = std::span(fileHeaders).first(headerSize);
     try {
-        if (forever && versionMatches && fallback.sig_rva && fallback.uncensor_rva && fallback.svc_rva) {
+        if (checkConfigured) {
             phaseEnd = std::min(GetTickCount64() + signatureWaitMs, readEnd);
             do {
                 if (!g_thrRunning || GetTickCount64() >= phaseEnd) break;
                 base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), pid));
                 if (!base) continue;
+                // Poll only the signature while the code section is still loading.
+                // The decoder must still verify the registration and its destination.
+                constexpr std::array<BYTE, 3> expectedSignature{0x0F, 0x94, 0xC3};
+                std::array<BYTE, 3> signature{};
+                if (!read(base + fallback.sig_rva, std::span(signature)) || signature != expectedSignature)
+                    continue;
                 scanned = ValidateConfiguredOffsets(read, base, fallback, headers);
                 if (scanned || scanned.error() == ScanError::invalid_image || scanned.error() == ScanError::ambiguous)
                     break;
@@ -1245,9 +1253,8 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
     std::jthread service;
     auto normalize = [&](std::stop_token stop, ULONGLONG firstWrite) {
         // Catch the service object's first usable values during Forever startup.
-        constexpr ULONGLONG serviceProbeMs = 1200;
-        const auto probeEnd = std::min(end, GetTickCount64() + serviceProbeMs);
-        bool probing = kind == CK_FOREVER;
+        const auto probeStart = GetTickCount64();
+        bool probing = fullViews;
         SetThreadPriority(GetCurrentThread(), probing ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_NORMAL);
         bool firstCheck = true;
         std::optional<DWORD> lastRegion;
@@ -1318,8 +1325,10 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
             const auto now = GetTickCount64();
             if (now >= end) break;
             if (probing) {
-                if (!serviceSynchronized && now < probeEnd) {
-                    SwitchToThread();
+                const auto probeAge = now - probeStart;
+                if (probeAge < serviceProbeMs) {
+                    if (TightServiceProbe(probeAge)) SwitchToThread();
+                    else if (WaitForSingleObject(writer.get(), 1) != WAIT_TIMEOUT) return;
                     continue;
                 }
                 probing = false;
@@ -1486,7 +1495,7 @@ static DWORD WINAPI UncensorWatchThread(LPVOID) {
             }
         }
         for (int i = 0; i < count; ++i) PinOnce(pids[i], starts[i]);
-        Sleep(100);
+        Sleep(processPollMs);
     }
     return 0;
 }
