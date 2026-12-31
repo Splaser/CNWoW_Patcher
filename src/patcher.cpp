@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.45.0"
+#define APP_VER  L"v1.47.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -383,27 +383,31 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max, UL
     return std::max(0, FindProcessesSnapshot(match, pids, max, startTimes));
 }
 
-static bool ReadProcessIds(std::vector<DWORD>& pids) {
-    using EnumProcessesFn = BOOL (WINAPI*)(DWORD*, DWORD, DWORD*);
-    static const auto enumerate = reinterpret_cast<EnumProcessesFn>(
-        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcesses"));
-    if (!enumerate) return false;
-
-    constexpr DWORD maxBufferBytes = 16384 * sizeof(DWORD);
-    pids.resize(pids.capacity() ? pids.capacity() : 1024);
-    while (pids.size() <= maxBufferBytes / sizeof(DWORD)) {
-        const auto capacity = static_cast<DWORD>(pids.size() * sizeof(DWORD));
-        DWORD bytes = 0;
-        if (!enumerate(pids.data(), capacity, &bytes) || !bytes || bytes % sizeof(DWORD)) return false;
-        if (bytes < capacity) {
-            pids.resize(bytes / sizeof(DWORD));
-            std::ranges::sort(pids);
+// The watchdog owns the cursor. A full snapshot periodically reconciles exits and PID reuse.
+static bool RefreshWowSnapshot(WinHandle& cursor) {
+    using NextProcess = LONG (NTAPI*)(HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE*);
+    static const auto next = reinterpret_cast<NextProcess>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextProcess"));
+    if (!next) return true;
+    constexpr LONG noMoreEntries = static_cast<LONG>(0x8000001A);
+    bool refresh = !cursor;
+    for (unsigned i = 0; i < 4096; ++i) {
+        HANDLE raw{};
+        const auto status = next(cursor.get(), PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, 0, &raw);
+        if (status == noMoreEntries) return refresh;
+        if (status < 0 || !raw) {
+            cursor.reset();
             return true;
         }
-        if (capacity == maxBufferBytes || bytes > capacity) return false;
-        pids.resize(pids.size() * 2);
+        cursor.reset(raw);
+        if (refresh) continue;
+        wchar_t path[1024]{};
+        DWORD length = std::size(path);
+        if (!QueryFullProcessImageNameW(raw, 0, path, &length)) return true;
+        const auto* slash = wcsrchr(path, L'\\');
+        if (IsWowName(slash ? slash + 1 : path)) refresh = true;
     }
-    return false;
+    return true;
 }
 
 static ULONGLONG StartTime(HANDLE process) {
@@ -1191,8 +1195,8 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         }
         if (!scanned) {
             scanned = std::unexpected(ScanError::unreadable);
-            const auto scanEnd = std::min(GetTickCount64() + (forever ? foreverRescanMs : standardScanMs), readEnd);
-            phaseEnd = forever ? scanEnd : readEnd;
+            const auto scanEnd = readEnd;
+            phaseEnd = scanEnd;
             if (forever) PinLog("forever full PE scan pid=%lu", pid);
             unsigned attempts = 0;
             do {
@@ -1204,8 +1208,8 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
                     scanned = ScanOffsets(read, base, fallback, headers);
                 }
                 if (scanned) break;
-                if (!ShouldRetryScan(scanned.error(), forever, kind == CK_RETAIL, AgeMs(created))) break;
-            } while (GetTickCount64() < scanEnd && WaitForSingleObject(reader.get(), 25) == WAIT_TIMEOUT);
+                if (!ShouldRetryScan(scanned.error(), AgeMs(created))) break;
+            } while (GetTickCount64() < scanEnd && WaitForSingleObject(reader.get(), attempts > 3 ? 250 : 25) == WAIT_TIMEOUT);
             if (kind == CK_RETAIL)
                 PinLog("retail PE scan pid=%lu attempts=%u age_ms=%llu status=%d", pid, attempts, AgeMs(created),
                        scanned ? -1 : static_cast<int>(scanned.error()));
@@ -1475,7 +1479,7 @@ static BOOL PinOnce(DWORD pid, ULONGLONG start) {
 
 static DWORD WINAPI UncensorWatchThread(LPVOID) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    std::vector<DWORD> previousPids, currentPids;
+    WinHandle cursor;
     DWORD pids[MAX_PROC];
     ULONGLONG starts[MAX_PROC];
     int count = 0;
@@ -1483,16 +1487,9 @@ static DWORD WINAPI UncensorWatchThread(LPVOID) {
     while (g_thrRunning) {
         PrunePinPids();
         const auto now = GetTickCount64();
-        const bool haveSnapshot = ReadProcessIds(currentPids);
-        // 即使 PID 列表相同也定期更新，覆盖两次轮询之间发生的 PID 复用。
-        if (!haveSnapshot || currentPids != previousPids || now - lastRefresh >= 1000) {
+        if (RefreshWowSnapshot(cursor) || now - lastRefresh >= 1000) {
             count = FindProcessesSnapshot(IsWowName, pids, MAX_PROC, starts);
-            if (haveSnapshot && count >= 0) {
-                previousPids.swap(currentPids);
-                lastRefresh = now;
-            } else {
-                previousPids.clear();
-            }
+            lastRefresh = count >= 0 ? now : 0;
         }
         for (int i = 0; i < count; ++i) PinOnce(pids[i], starts[i]);
         Sleep(processPollMs);
@@ -1913,18 +1910,24 @@ static DWORD WINAPI FullScanThread(LPVOID parameter) {
                     try {
                         const auto base = reinterpret_cast<std::uintptr_t>(FindWowModuleBase(reader.get(), job->pid));
                         if (!base) return;
-                        const auto probeEnd = std::min(deadline, GetTickCount64() + 1000);
+                        const auto probeEnd = deadline;
                         // The metadata pointer is populated during DB2 startup.
                         const auto probeAge = AgeMs(job->start);
                         if (probeAge < 700 &&
                             WaitForSingleObject(reader.get(), static_cast<DWORD>(700 - probeAge)) != WAIT_TIMEOUT)
                             return;
-                        const auto roots = FindLocaleAnchors(reader.get(), base, probeEnd);
+                        std::vector<std::uintptr_t> roots;
+                        while (g_thrRunning && !anchored && GetTickCount64() < probeEnd) {
+                            roots = FindLocaleAnchors(reader.get(), base, probeEnd);
+                            if (!roots.empty()) break;
+                            if (WaitForSingleObject(reader.get(), 250) != WAIT_TIMEOUT) return;
+                        }
                         if (roots.empty()) return;
-                        while (g_thrRunning && GetTickCount64() < probeEnd) {
+                        while (g_thrRunning && !anchored && GetTickCount64() < probeEnd) {
                             const auto plan = FindAnchoredLocalePlan(reader.get(), roots, probeEnd);
                             if (!plan.parsed.empty()) {
                                 const std::lock_guard lock(apply);
+                                if (anchored) return;
                                 const auto status = job->verifyOnly ? VerifyLocalePlan(reader.get(), *job, plan, deadline) :
                                                                     ApplyLocalePlan(*job, plan, deadline);
                                 if (status == LocaleResult::applied) {
@@ -1962,6 +1965,7 @@ static DWORD WINAPI FullScanThread(LPVOID parameter) {
                             for (std::size_t i = 0; i < focus.count; ++i) focus.centers[i] = plan->raw[i].entry;
                         }
                     }
+                    if (result == LocaleResult::applied) anchored = true;
                 }
                 if (anchor.joinable()) anchor.join();
                 if (anchored) {

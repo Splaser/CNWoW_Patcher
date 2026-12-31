@@ -37,12 +37,16 @@ bool Matches(Bytes bytes, std::span<const PatternByte> pattern) {
         [](auto byte, auto patternByte) { return (byte & patternByte.mask) == patternByte.value; });
 }
 
+static DWORD SectionSpan(const IMAGE_SECTION_HEADER& header) {
+    return header.Misc.VirtualSize ? header.Misc.VirtualSize : header.SizeOfRawData;
+}
+
 struct Section {
     IMAGE_SECTION_HEADER header;
 
     bool contains(Rva rva, std::size_t size) const {
         const auto start = header.VirtualAddress;
-        const auto length = header.Misc.VirtualSize;
+        const auto length = SectionSpan(header);
         return rva >= start && size <= length && rva - start <= length - size;
     }
 
@@ -133,11 +137,14 @@ struct Image {
             if (!fileHeaders.empty()) {
                 IMAGE_SECTION_HEADER remote{};
                 if (!readObject(entry, remote)) return std::unexpected(ScanError::unreadable);
-                if (std::memcmp(&section.header, &remote, sizeof(remote)) != 0)
+                const auto& disk = section.header;
+                if (std::memcmp(disk.Name, remote.Name, IMAGE_SIZEOF_SHORT_NAME) != 0 ||
+                    disk.VirtualAddress != remote.VirtualAddress || disk.Misc.VirtualSize != remote.Misc.VirtualSize ||
+                    disk.Characteristics != remote.Characteristics)
                     return std::unexpected(ScanError::invalid_image);
             }
             const auto start = section.header.VirtualAddress;
-            const auto length = section.header.Misc.VirtualSize;
+            const auto length = SectionSpan(section.header);
             if (!length) continue;
             if (start < opt.SizeOfHeaders || start >= size || length > size - start)
                 return std::unexpected(ScanError::invalid_image);
@@ -146,7 +153,7 @@ struct Image {
         std::ranges::sort(sections, {}, [](const auto& section) { return section.header.VirtualAddress; });
         for (std::size_t i = 1; i < sections.size(); ++i) {
             const auto& prev = sections[i - 1].header;
-            if (prev.VirtualAddress + prev.Misc.VirtualSize > sections[i].header.VirtualAddress)
+            if (prev.VirtualAddress + SectionSpan(prev) > sections[i].header.VirtualAddress)
                 return std::unexpected(ScanError::invalid_image);
         }
 
@@ -244,7 +251,7 @@ Rva GetterRegion(const Image& image, const CodeSection& code, const ZydisDecoder
     const auto* section = image.sectionAt(code.begin, 1);
     if (!section || !section->contains(getter, 1)) return 0;
     std::array<std::uint8_t, ZYDIS_MAX_INSTRUCTION_LENGTH * 2> buffer{};
-    const auto remaining = section->header.Misc.VirtualSize - (getter - section->header.VirtualAddress);
+    const auto remaining = SectionSpan(section->header) - (getter - section->header.VirtualAddress);
     const auto size = std::min<std::size_t>(buffer.size(), remaining);
     auto target = std::span(buffer).first(size);
     if (!image.readAt(getter, target)) {
@@ -520,7 +527,7 @@ std::expected<ResolvedOffsets, ScanError> ScanOffsets(
             continue;
         foundCode = true;
         const auto start = section.header.VirtualAddress;
-        const Rva size = section.header.Misc.VirtualSize;
+        const Rva size = SectionSpan(section.header);
         if (size > sectionSizeLimit)
             return std::unexpected(ScanError::invalid_image);
 

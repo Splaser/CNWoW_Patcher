@@ -270,8 +270,13 @@ void TestRewrittenMappedHeaders() {
     fixture.put(optional + offsetof(IMAGE_OPTIONAL_HEADER64, SizeOfHeaders), DWORD{0xffffffff});
     fixture.put(optional + offsetof(IMAGE_OPTIONAL_HEADER64, NumberOfRvaAndSizes), DWORD{0xffffffff});
     Check(fixture.scan() == std::unexpected(ScanError::invalid_image), "rewritten mapped headers were accepted");
+    constexpr auto sectionTable = 0x80 + sizeof(IMAGE_NT_HEADERS64);
+    fixture.put(sectionTable + offsetof(IMAGE_SECTION_HEADER, PointerToRawData), DWORD{0x1111});
     const auto result = fixture.scan({}, 0, original);
     Check(result && result->offsets.sig_rva == sig, "rejected matching executable headers on disk");
+    fixture.put(sectionTable + offsetof(IMAGE_SECTION_HEADER, VirtualAddress), DWORD{0x2222});
+    Check(fixture.scan({}, 0, original) == std::unexpected(ScanError::invalid_image), "accepted moved code");
+    fixture.put(sectionTable + offsetof(IMAGE_SECTION_HEADER, VirtualAddress), DWORD{text});
     fixture.put(file + offsetof(IMAGE_FILE_HEADER, TimeDateStamp), DWORD{42});
     Check(fixture.scan({}, 0, original) == std::unexpected(ScanError::invalid_image),
           "accepted executable headers from a different build");
@@ -467,12 +472,10 @@ void TestLocalePrefixes() {
 void TestPinRetry() {
     Check(!TightServiceProbe(399) && TightServiceProbe(400) && TightServiceProbe(1199) &&
           !TightServiceProbe(1200), "incorrect startup service probe interval");
-    Check(ShouldRetryScan(ScanError::no_match, false, true, 1100), "Retail stopped after a slow first scan");
-    Check(!ShouldRetryScan(ScanError::no_match, false, true, 2500), "Retail exceeded the startup grace period");
-    Check(!ShouldRetryScan(ScanError::no_match, false, false, 1100), "extended Classic startup retries");
-    Check(ShouldRetryScan(ScanError::no_match, true, false, 3000), "shortened Forever rescan");
-    Check(!ShouldRetryScan(ScanError::ambiguous, false, true, 400), "retried an ambiguous Retail match");
-    Check(!ShouldRetryScan(ScanError::invalid_image, false, true, 400), "retried an invalid Retail image");
+    Check(ShouldRetryScan(ScanError::no_match, 4500), "abandoned slow startup");
+    Check(!ShouldRetryScan(ScanError::no_match, patchWindowMs), "retried after startup");
+    Check(!ShouldRetryScan(ScanError::ambiguous, 400), "retried an ambiguous Retail match");
+    Check(!ShouldRetryScan(ScanError::invalid_image, 400), "retried an invalid Retail image");
     Check(patchWindowMs == 20000 && fullWriteWindowMs == 10000 && slowWriteIntervalMs == 50,
           "startup pacing differs from upstream");
     Check(!ShouldRetryPin(true, true, 2000, 4000), "started a duplicate worker");
