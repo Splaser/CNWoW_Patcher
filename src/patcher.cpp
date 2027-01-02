@@ -146,7 +146,7 @@ static int TargetForProcess(ULONGLONG startTime) {
 #define MAX_PROC 16
 // 写入限于进程启动窗口；超时后只读检测。
 static constexpr ULONGLONG PATCH_ACTIVE_MS = patchWindowMs;
-enum class LocaleResult { pending, no_match, ambiguous, unreadable, write_error, readback_unreadable, readback_mismatch, applied, stopped };
+enum class LocaleResult { pending, no_match, ambiguous, unreadable, write_error, readback_unreadable, readback_mismatch, missed_window, applied, stopped };
 struct LocaleTarget {
     DWORD pid;
     ULONGLONG startTime;
@@ -1274,7 +1274,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
             const auto previousObject = state.object;
             const auto previousField = state.valueOffset;
             ServiceProbe probe;
-            const bool trace = forever && !serviceSynchronized && probeLines < 12;
+            const bool trace = fullViews && !serviceSynchronized && probeLines < 12;
             const bool checkRegion = firstCheck || trace;
             const auto result = NormalizeService(writer.get(), base, *scanned, fullViews, state, trace ? &probe : nullptr);
             const auto checkedAt = AgeMs(created);
@@ -1283,8 +1283,9 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
                           result == ServiceResult::applied)) {
                 const auto currentBefore = probe.current.value_or(ServiceTuple{});
                 const auto defaultBefore = probe.configured.value_or(ServiceTuple{});
-                PinLog("forever service probe pid=%lu age_ms=%llu stage=%s current_read=%d current=%08X/%u/%u configured_read=%d configured=%08X/%u/%u",
-                       pid, checkedAt, probe.stage, probe.current.has_value(), currentBefore[0], currentBefore[1], currentBefore[2],
+                PinLog("%s service probe pid=%lu age_ms=%llu stage=%s current_read=%d current=%08X/%u/%u configured_read=%d configured=%08X/%u/%u",
+                       forever ? "forever" : "retail", pid, checkedAt, probe.stage, probe.current.has_value(),
+                       currentBefore[0], currentBefore[1], currentBefore[2],
                        probe.configured.has_value(), defaultBefore[0], defaultBefore[1], defaultBefore[2]);
                 lastProbe = probe;
                 ++probeLines;
@@ -1325,7 +1326,7 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
                        !fullViews ? "default-only" :
                        !state.zeroString ? "already-zero" : state.allocatedString ? "allocated" : "shared",
                        static_cast<unsigned long>(state.valueOffset));
-                if (kind == CK_FOREVER && state.initialTuple) {
+                if (fullViews && state.initialTuple) {
                     const auto& tuple = *state.initialTuple;
                     PinLog("service initial tuple pid=%lu val=0x%X/%u/%u", pid, tuple[0], tuple[1], tuple[2]);
                 }
@@ -1402,6 +1403,10 @@ static bool PatchUncensor(const PinJob& job, UncensorReport& report) {
         return accessFailure("write-default", writerError);
 
     const auto verified = ReadUncensorStatus(reader.get(), pid, base, *scanned, report, fullViews, &state, ambiguousService);
+    if (fullViews && state.initialTuple && *state.initialTuple != serviceZero &&
+        (report.defaultValue == Readback::mismatch || report.cvar == Readback::mismatch)) {
+        LogMsg(L"pid %lu: 服务对象首次可读时已非零，最终回读不符，可能已错过启动窗口", pid);
+    }
     if ((!finishedWindow && !serviceSettled) || !writes || writerFailed || !verified) return false;
     CacheOffsets(kind, *verified, version);
     return true;
@@ -1836,6 +1841,11 @@ static LocaleResult VerifyLocalePlan(HANDLE reader, const FullScanJob& job, cons
 }
 
 static void RecordLocaleResult(LocaleTarget& target, LocaleResult result, bool verifyOnly = false) {
+    if (verifyOnly && result == LocaleResult::readback_mismatch) {
+        if (target.lastResult != LocaleResult::pending && target.lastResult != LocaleResult::no_match &&
+            target.lastResult != LocaleResult::stopped) return;
+        result = LocaleResult::missed_window;
+    }
     if (result == target.lastResult || target.parsedDone) return;
     switch (result) {
     case LocaleResult::no_match: LogMsg(L"pid %lu: 尚未找到载入界面运行时表", target.pid); break;
@@ -1844,6 +1854,7 @@ static void RecordLocaleResult(LocaleTarget& target, LocaleResult result, bool v
     case LocaleResult::write_error: LogMsg(L"pid %lu: 载入界面写入失败", target.pid); break;
     case LocaleResult::readback_unreadable: LogMsg(L"pid %lu: 载入界面写入后未读回", target.pid); break;
     case LocaleResult::readback_mismatch: LogMsg(L"pid %lu: 载入界面回读值不符", target.pid); break;
+    case LocaleResult::missed_window: LogMsg(L"pid %lu: 载入界面处理窗口已过，只读回查与目标不符", target.pid); break;
     case LocaleResult::applied: LogMsg(L"pid %lu: 载入界面运行时表已验证", target.pid); break;
     default: break;
     }
@@ -2244,6 +2255,7 @@ static COLORREF BuildClientStatus(wchar_t* out, std::size_t cap, bool& requiresA
         case LocaleResult::write_error: status = L"界面写入失败"; break;
         case LocaleResult::readback_unreadable: status = L"界面未读回"; break;
         case LocaleResult::readback_mismatch: status = L"界面值不对"; break;
+        case LocaleResult::missed_window: status = L"界面已过处理时限"; break;
         case LocaleResult::unreadable: status = L"界面候选无法复核"; break;
         case LocaleResult::ambiguous: status = L"界面匹配有歧义"; break;
         default:
@@ -2271,7 +2283,7 @@ static COLORREF BuildClientStatus(wchar_t* out, std::size_t cap, bool& requiresA
             const int checks = (report.defaultValue == Readback::verified) + (report.cvar == Readback::verified);
             verified |= client.applied && checks == 2;
             issue |= checks < 2;
-            if (checks == 2) anti = client.applied ? L" · 反和谐√" : L" · 反和谐已回读，未确认本轮生效";
+            if (checks == 2) anti = client.applied ? L" · 反和谐回读√" : L" · 反和谐已回读，未确认本轮生效";
             else if (checks == 1) anti = L" · 反和谐部分验证";
             else if (report.defaultValue == Readback::mismatch || report.cvar == Readback::mismatch)
                 anti = L" · 反和谐值不对";
