@@ -60,7 +60,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.47.0"
+#define APP_VER  L"v1.48.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -436,6 +436,7 @@ static std::array<std::optional<ClientVersion>, CK_NONE> g_clientVersions;
 static std::mutex g_offsetsMutex;
 static std::filesystem::path g_iniCachePath;
 static bool g_iniCacheWritable{};
+static IniCacheWriter g_iniWriter;
 
 static ClientOffsets OffsetHints(ClientKind kind, const std::optional<ClientVersion>& actual, bool& versionMatches) {
     const std::lock_guard lock(g_offsetsMutex);
@@ -654,9 +655,11 @@ static void LoadOffsets() {
     const std::filesystem::path module = length && length < std::size(modulePath)
         ? std::filesystem::path(modulePath) : std::filesystem::path{};
     if (!AppDataDirectory().empty()) g_iniCachePath = AppDataDirectory() / iniFilename;
-    g_iniCacheWritable = ProbeIniCache(g_iniCachePath);
+    g_iniWriter.readable = CanReadIniCache(g_iniCachePath);
+    g_iniCacheWritable = g_iniWriter.readable && ProbeIniCache(g_iniCachePath);
     const auto exeTime = IniFileTime(module);
-    const auto cacheTime = IniFileTime(g_iniCachePath);
+    const auto cacheTime = g_iniWriter.readable ? IniFileTime(g_iniCachePath) : 0;
+    if (!g_iniWriter.readable) PinLog("ini unreadable at startup; saving disabled until restart");
     PinLog("ini cache=%s source=%s writable=%d", Utf8(g_iniCachePath.c_str()).c_str(),
            cacheTime ? "cache" : "embedded", g_iniCacheWritable);
 
@@ -720,7 +723,9 @@ static void CacheOffsets(ClientKind kind, const ClientOffsets& offsets, const st
         return hints.*field.member == offsets.*field.member;
     }))) return;
     const auto* section = clients[kind].section;
-    if (SaveIniOffsets(g_iniCachePath, section, offsets, version)) {
+    if (g_iniWriter.save(g_iniCachePath, APP_VER, [&](const wchar_t* temp) {
+            return WriteIniOffsets(temp, section, offsets, version);
+        })) {
         hints = offsets;
         g_clientVersions[kind] = version;
         PinLog("ini cache updated section=%s", Utf8(section).c_str());
@@ -2110,7 +2115,7 @@ static constexpr wchar_t SETTINGS_KEY[] = L"Software\\CNWoWPatcher";
 static constexpr wchar_t AUTO_EXIT_VALUE[] = L"AutoExit";
 
 static bool LoadAutoExit() {
-    if (!g_iniCachePath.empty()) {
+    if (g_iniWriter.readable) {
         const auto enabled = GetPrivateProfileIntW(L"settings", L"exit_after_game", 2, g_iniCachePath.c_str());
         if (enabled <= 1) return enabled == 1;
     }
@@ -2121,10 +2126,8 @@ static bool LoadAutoExit() {
 
 static bool SaveAutoExit(bool enabled) {
     const std::lock_guard lock(g_offsetsMutex);
-    return UpdateIniFile(g_iniCachePath, [&](const wchar_t* temp) {
-        return WritePrivateProfileStringW(L"settings", L"exit_after_game", enabled ? L"1" : L"0", temp) &&
-               WritePrivateProfileStringW(L"settings", L"app_ver", APP_VER, temp);
-    });
+    g_iniWriter.pendingExit = enabled;
+    return g_iniWriter.save(g_iniCachePath, APP_VER, [](const wchar_t*) { return true; });
 }
 
 static void TrayShow(void) {
@@ -2294,6 +2297,7 @@ static void UpdateUI(void) {
     UpdateTrayStatus(status);
 
     SetTextIfChanged(g_lblAdminHint, requiresAdmin ? L"请以管理员身份重新运行补丁器" :
+                     !g_iniWriter.readable ? L"配置无法读取，解除占用后请重启补丁器" :
                      !g_iniCacheWritable ? L"AppData 配置缓存不可写" : L"");
 }
 

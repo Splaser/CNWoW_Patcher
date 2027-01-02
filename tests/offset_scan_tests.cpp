@@ -355,9 +355,31 @@ void TestOffsetConfiguration() {
           DeleteFileW(filename), "could not reserve a fresh cache test path");
     const ClientOffsets retail{0x20000, 0x30000, 0x40000, 0x50000, 0x120};
     const ClientOffsets forever{0x60000, 0x70000, 0x80000, 0x90000, 0x124};
-    const bool saved = SaveIniOffsets(filename, L"retail", retail, ClientVersion{12, 1, 7, 71423}) &&
-                       SaveIniOffsets(filename, L"forever", forever) &&
-                       SaveIniOffsets(filename, L"retail", retail, ClientVersion{12, 1, 7, 71450});
+    IniCacheWriter writer{CanReadIniCache(filename)};
+    const auto save = [&](const wchar_t* section, const ClientOffsets& offsets,
+                          std::optional<ClientVersion> version = std::nullopt) {
+        return writer.save(filename, L"v1.48.0", [&](const wchar_t* temp) {
+            return WriteIniOffsets(temp, section, offsets, version);
+        });
+    };
+    Check(save(L"retail", retail, ClientVersion{12, 1, 7, 71423}), "cannot create initial INI");
+    const auto hold = CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(hold != INVALID_HANDLE_VALUE, "cannot lock INI against replacement");
+    writer.pendingExit = true;
+    Check(!save(L"forever", forever) && writer.pendingExit.has_value(), "locked save lost pending settings");
+    CloseHandle(hold);
+    Check(!GetPrivateProfileIntW(L"forever", L"svc_rva", 0, filename) &&
+          !GetPrivateProfileIntW(L"settings", L"exit_after_game", 0, filename), "partial INI escaped a failed save");
+    const auto deny = CreateFileW(filename, GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(deny != INVALID_HANDLE_VALUE, "cannot deny INI reads");
+    IniCacheWriter blocked{CanReadIniCache(filename)};
+    CloseHandle(deny);
+    Check(!blocked.save(filename, L"v1.48.0", [](const wchar_t*) { return true; }),
+          "unreadable startup cache was overwritten after unlock");
+    const bool saved = save(L"forever", forever) && !writer.pendingExit &&
+                       GetPrivateProfileIntW(L"settings", L"exit_after_game", 0, filename) == 1 &&
+                       save(L"retail", retail, ClientVersion{12, 1, 7, 71450});
     wchar_t version[48]{};
     GetPrivateProfileStringW(L"retail", L"version", L"", version, std::size(version), filename);
     const bool retained = GetPrivateProfileIntW(L"retail", L"svc_rva", 0, filename) == retail.svc_rva &&

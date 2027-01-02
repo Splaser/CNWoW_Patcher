@@ -111,6 +111,18 @@ inline constexpr OffsetIniField offsetIniFields[] = {
     {L"svc_value_off", &ClientOffsets::svc_value_off},
 };
 
+inline bool CanReadIniCache(const std::filesystem::path& path) {
+    if (path.empty()) return false;
+    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    char byte{};
+    DWORD count{};
+    const bool readable = ReadFile(file, &byte, 1, &count, nullptr) != FALSE;
+    CloseHandle(file);
+    return readable;
+}
+
 // Publish the updated INI only after all writes succeed, preserving unrelated keys.
 template<class Update>
 inline bool UpdateIniFile(const std::filesystem::path& cache, Update update) {
@@ -126,19 +138,34 @@ inline bool UpdateIniFile(const std::filesystem::path& cache, Update update) {
     return ok;
 }
 
-inline bool SaveIniOffsets(const std::filesystem::path& cache, const wchar_t* section, const ClientOffsets& offsets,
-                           const std::optional<ClientVersion>& version = std::nullopt) {
-    return UpdateIniFile(cache, [&](const wchar_t* temp) {
-        for (const auto& [key, member] : offsetIniFields) {
-            wchar_t value[16]{};
-            std::swprintf(value, std::size(value), L"0x%lX", static_cast<unsigned long>(offsets.*member));
-            if (!WritePrivateProfileStringW(section, key, value, temp)) return false;
-        }
-        if (!version) return WritePrivateProfileStringW(section, L"version", nullptr, temp) != FALSE;
-        wchar_t value[48]{};
-        const auto& [major, minor, patch, build] = *version;
-        std::swprintf(value, std::size(value), L"%u.%u.%u.%u", unsigned(major), unsigned(minor),
-                      unsigned(patch), unsigned(build));
-        return WritePrivateProfileStringW(section, L"version", value, temp) != FALSE;
-    });
+struct IniCacheWriter {
+    bool readable = false;
+    std::optional<bool> pendingExit;
+
+    template<class Update>
+    bool save(const std::filesystem::path& cache, const wchar_t* appVersion, Update update) {
+        if (!readable) return false;
+        const bool saved = UpdateIniFile(cache, [&](const wchar_t* temp) {
+            if (pendingExit && !WritePrivateProfileStringW(L"settings", L"exit_after_game", *pendingExit ? L"1" : L"0", temp))
+                return false;
+            return WritePrivateProfileStringW(L"settings", L"app_ver", appVersion, temp) && update(temp);
+        });
+        if (saved) pendingExit.reset();
+        return saved;
+    }
+};
+
+inline bool WriteIniOffsets(const wchar_t* temp, const wchar_t* section, const ClientOffsets& offsets,
+                            const std::optional<ClientVersion>& version = std::nullopt) {
+    for (const auto& [key, member] : offsetIniFields) {
+        wchar_t value[16]{};
+        std::swprintf(value, std::size(value), L"0x%lX", static_cast<unsigned long>(offsets.*member));
+        if (!WritePrivateProfileStringW(section, key, value, temp)) return false;
+    }
+    if (!version) return WritePrivateProfileStringW(section, L"version", nullptr, temp) != FALSE;
+    wchar_t value[48]{};
+    const auto& [major, minor, patch, build] = *version;
+    std::swprintf(value, std::size(value), L"%u.%u.%u.%u", unsigned(major), unsigned(minor),
+                  unsigned(patch), unsigned(build));
+    return WritePrivateProfileStringW(section, L"version", value, temp) != FALSE;
 }
